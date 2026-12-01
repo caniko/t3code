@@ -18,6 +18,7 @@ import { compareExactServiceVersions } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { isServerOwnershipHeld } from "../serverOwnership.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import {
@@ -61,9 +62,8 @@ export const connectEnabled = (link: {
   // The server starts no tunnel for a CLI publish-only link, even with an old tunnel config.
   !link.revoked && (link.cliDesired ? link.cliMode === "managed" : link.managedTunnel);
 
-const readSetup = Effect.fn("cli.up.read_setup")(function* () {
+const readAccessSettings = Effect.fn("cli.up.read_access_settings")(function* () {
   const { baseDir } = yield* ServerConfig.ServerConfig;
-  const service = yield* (yield* BootService.BootService).status;
   const { entries } = yield* CliService.readServiceEnv(baseDir);
   // Parsed as the server parses it.
   const lan = yield* Config.Boolean("T3CODE_LAN")
@@ -80,15 +80,19 @@ const readSetup = Effect.fn("cli.up.read_setup")(function* () {
         revoked: connectRevoked,
       })
     : null;
+  return { connect, connectRevoked, lan, host: entries.T3CODE_HOST };
+});
+
+const readSetup = Effect.fn("cli.up.read_setup")(function* () {
+  const service = yield* (yield* BootService.BootService).status;
+  const settings = yield* readAccessSettings();
   // Another home's service doesn't read this home's service.env.
   const servesThisHome = service.installed && service.otherBaseDir === undefined;
   return {
+    ...settings,
     service,
-    connect,
-    connectRevoked,
-    lan: Option.getOrElse(lan, () => servesThisHome),
-    lanFromOldDefault: Option.isNone(lan) && servesThisHome && entries.T3CODE_HOST === undefined,
-    host: entries.T3CODE_HOST,
+    lan: Option.getOrElse(settings.lan, () => servesThisHome),
+    lanFromOldDefault: Option.isNone(settings.lan) && servesThisHome && settings.host === undefined,
   } satisfies Setup;
 });
 
@@ -517,6 +521,16 @@ export const connectCommand = Command.make("connect", {
 );
 
 /** `t3 status --json`, for scripts and agents. */
+const accessJson = (setup: Omit<Setup, "service" | "lan"> & { readonly lan: boolean | null }) => ({
+  connect:
+    setup.connect === null ? null : { enabled: setup.connect, revoked: setup.connectRevoked },
+  lan: {
+    enabled: setup.lan,
+    inheritedDefault: setup.lanFromOldDefault,
+    hostOverride: setup.host ?? null,
+  },
+});
+
 const setupJson = (setup: Setup) =>
   JSON.stringify(
     {
@@ -526,25 +540,28 @@ const setupJson = (setup: Setup) =>
         installedVersion: setup.service.installedVersion ?? null,
         otherBaseDir: setup.service.otherBaseDir ?? null,
       },
-      connect:
-        setup.connect === null ? null : { enabled: setup.connect, revoked: setup.connectRevoked },
-      lan: {
-        enabled: setup.lan,
-        inheritedDefault: setup.lanFromOldDefault,
-        hostOverride: setup.host ?? null,
-      },
+      ...accessJson(setup),
     },
     null,
     2,
   );
 
-const managedStatusJson = (runningServer: { pid: number; origin: string } | null) =>
+const managedStatusJson = (
+  settings: Effect.Success<ReturnType<typeof readAccessSettings>>,
+  runningServer: { pid: number; origin: string } | null,
+) =>
   JSON.stringify(
     {
       service: {
         managedExternally: true,
         statusCommand: CliService.managedServiceStatusCommand,
+        supported: null,
+        installed: null,
+        installedVersion: null,
+        otherBaseDir: null,
       },
+      // Read the home's settings, not the external unit's environment.
+      ...accessJson({ ...settings, lan: Option.getOrNull(settings.lan), lanFromOldDefault: false }),
       runningServer,
     },
     null,
@@ -569,14 +586,23 @@ export const statusCommand = Command.make("status", {
         quietLogs: flags.json,
       });
       if (yield* CliService.isLinuxIntegrationDisabled) {
+        const statePath = config.serverRuntimeStatePath;
+        const state = yield* readLiveServerRuntimeState(statePath);
         const runningServer = Option.match(
-          yield* readLiveServerRuntimeState(config.serverRuntimeStatePath),
-          {
-            onNone: () => null,
-            onSome: ({ pid, origin }) => ({ pid, origin }),
-          },
+          Option.filter(
+            state,
+            ({ ownerId }) => ownerId === undefined || isServerOwnershipHeld(statePath),
+          ),
+          { onNone: () => null, onSome: ({ pid, origin }) => ({ pid, origin }) },
         );
-        if (flags.json) return yield* Console.log(managedStatusJson(runningServer));
+        if (flags.json) {
+          const settings = yield* readAccessSettings().pipe(
+            Effect.provide(
+              ServerSecretStore.layer.pipe(Layer.provideMerge(ServerConfig.layer(config))),
+            ),
+          );
+          return yield* Console.log(managedStatusJson(settings, runningServer));
+        }
         return yield* Console.log(
           `${CliService.managedServiceStatusMessage}\n` +
             (runningServer === null

@@ -13,15 +13,18 @@ import * as Queue from "effect/Queue";
 import * as Terminal from "effect/Terminal";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
+import { hasCloudPublicConfig } from "../cloud/publicConfig.ts";
+import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
 } from "../serverRuntimeState.ts";
-import { upsertServiceEnv } from "./service.ts";
+import { upsertServiceEnv, writeServiceEnv } from "./service.ts";
 import { connectEnabled, planRoutes, statusCommand, upCommand } from "./up.ts";
 
 const none = Option.none<boolean>();
@@ -160,13 +163,19 @@ const answering = (text: string) =>
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))("t3 up", (it) => {
   afterEach(() => vi.restoreAllMocks());
 
-  it.effect.each([{ json: false }, { json: true }])(
-    "reports managed service and live server without loading the T3 service backend (json=$json)",
-    ({ json }) =>
+  it.effect.each([
+    { json: false, locked: true },
+    { json: true, locked: true },
+    { json: true, locked: false },
+  ])(
+    "reports managed status without calling the T3 service backend (json=$json, locked=$locked)",
+    ({ json, locked }) =>
       Effect.gen(function* () {
         const backend = vi.spyOn(BootService, "layer");
+        const spawn = vi.fn(() => Effect.die("unexpected process spawn"));
         const fs = yield* FileSystem.FileSystem;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "m3-managed-status-" });
+        const statePath = `${baseDir}/userdata/server-runtime.json`;
         const state = yield* makePersistedServerRuntimeState({
           config: {
             host: undefined,
@@ -176,10 +185,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
           },
           port: 4321,
         });
+        expect(state.pid).toBe(process.pid);
         yield* fs.makeDirectory(`${baseDir}/userdata`);
+        yield* writeServiceEnv(baseDir, { T3CODE_LAN: "true", T3CODE_HOST: "192.0.2.1" });
+        if (locked) yield* holdServerOwnershipLock(statePath);
         yield* persistServerRuntimeState({
-          path: `${baseDir}/userdata/server-runtime.json`,
-          state,
+          path: statePath,
+          state: { ...state, ownerId: "test-owner" },
         });
 
         const env = { T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION: "1" };
@@ -189,6 +201,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         ).pipe(
           Effect.andThen(TestConsole.logLines),
           Effect.provideService(HostProcess.Environment, env),
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(spawn),
+          ),
           Effect.provide(
             Layer.mergeAll(
               ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
@@ -197,15 +213,27 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
           ),
         );
         expect(backend).not.toHaveBeenCalled();
+        expect(spawn).not.toHaveBeenCalled();
         const output = lines.join("\n");
         const command = "systemctl --user status m3code.service";
         expect(output).toContain(command);
-        expect(output).toContain(state.origin);
+        expect(output).not.toContain("t3code.service");
         if (json) {
-          expect(JSON.parse(output)).toMatchObject({
-            service: { managedExternally: true, statusCommand: command },
-            runningServer: { pid: state.pid, origin: state.origin },
+          expect(JSON.parse(output)).toEqual({
+            service: {
+              managedExternally: true,
+              statusCommand: command,
+              supported: null,
+              installed: null,
+              installedVersion: null,
+              otherBaseDir: null,
+            },
+            connect: hasCloudPublicConfig ? { enabled: false, revoked: false } : null,
+            lan: { enabled: true, inheritedDefault: false, hostOverride: "192.0.2.1" },
+            runningServer: locked ? { pid: state.pid, origin: state.origin } : null,
           });
+        } else {
+          expect(output).toContain(state.origin);
         }
       }),
   );
