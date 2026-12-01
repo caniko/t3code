@@ -103,6 +103,10 @@
       "types": "./src/server/processGroup.ts",
       "import": "./src/server/processGroup.ts"
     },
+    "./server/projectPortalTmpdir": {
+      "types": "./src/server/projectPortalTmpdir.ts",
+      "import": "./src/server/projectPortalTmpdir.ts"
+    },
     "./server/ProviderAdapter": {
       "types": "./src/server/ProviderAdapter.ts",
       "import": "./src/server/ProviderAdapter.ts"
