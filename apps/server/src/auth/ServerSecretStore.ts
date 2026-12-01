@@ -163,6 +163,37 @@ export class ServerSecretStore extends Context.Service<
   }
 >()("t3/auth/ServerSecretStore") {}
 
+export const makeSecretReader = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const { secretsDir } = yield* ServerConfig.ServerConfig;
+  const get: ServerSecretStore["Service"]["get"] = (name) =>
+    resolveSecretPath(path, secretsDir, name).pipe(
+      Effect.flatMap((secretPath) =>
+        fileSystem.readFile(secretPath).pipe(
+          Effect.map((bytes) => Option.some(Uint8Array.from(bytes))),
+          Effect.catch((cause) =>
+            cause.reason._tag === "NotFound"
+              ? Effect.succeedNone
+              : Effect.fail(new SecretStoreReadError({ resource: `secret ${name}`, cause })),
+          ),
+        ),
+      ),
+      Effect.withSpan("ServerSecretStore.get"),
+    );
+  return get;
+});
+
+// Some names carry text from outside the server; one with a separator would leave the directory.
+const resolveSecretPath = (
+  path: Path.Path,
+  directory: string,
+  name: string,
+): Effect.Effect<string, SecretStoreNameError> =>
+  /[/\\\0]/.test(name)
+    ? Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
+    : Effect.succeed(path.join(directory, `${name}.bin`));
+
 /** @public */
 export const make = Effect.gen(function* () {
   const crypto = yield* SecureRandom.SecureRandom;
@@ -181,37 +212,15 @@ export const make = Effect.gen(function* () {
     ),
   );
 
-  // Some names carry text from outside the server; one with a separator would leave the directory.
-  const resolveSecretPath = (name: string): Effect.Effect<string, SecretStoreNameError> =>
-    /[/\\\0]/.test(name)
-      ? Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
-      : Effect.succeed(path.join(serverConfig.secretsDir, `${name}.bin`));
+  const resolvePath = (name: string) => resolveSecretPath(path, serverConfig.secretsDir, name);
   const emptySecretRepair = yield* Semaphore.make(1);
   const isMissingOrNonEmpty = (secret: Option.Option<Uint8Array>) =>
     Option.isNone(secret) || secret.value.byteLength > 0;
 
-  const get: ServerSecretStore["Service"]["get"] = (name) =>
-    resolveSecretPath(name).pipe(
-      Effect.flatMap((secretPath) =>
-        fileSystem.readFile(secretPath).pipe(
-          Effect.map((bytes) => Option.some(Uint8Array.from(bytes))),
-          Effect.catch((cause) =>
-            cause.reason._tag === "NotFound"
-              ? Effect.succeedNone
-              : Effect.fail(
-                  new SecretStoreReadError({
-                    resource: `secret ${name}`,
-                    cause,
-                  }),
-                ),
-          ),
-        ),
-      ),
-      Effect.withSpan("ServerSecretStore.get"),
-    );
+  const get = yield* makeSecretReader;
 
   const set: ServerSecretStore["Service"]["set"] = (name, value) =>
-    resolveSecretPath(name).pipe(
+    resolvePath(name).pipe(
       Effect.flatMap((secretPath) => setAt(name, secretPath, value)),
       Effect.withSpan("ServerSecretStore.set"),
     );
@@ -253,7 +262,7 @@ export const make = Effect.gen(function* () {
   // `link` publishes the fully written temp file under the final name, or fails with
   // AlreadyExists, so a concurrent reader never observes a partially written secret.
   const create: ServerSecretStore["Service"]["create"] = (name, value) =>
-    resolveSecretPath(name).pipe(Effect.flatMap((secretPath) => createAt(name, secretPath, value)));
+    resolvePath(name).pipe(Effect.flatMap((secretPath) => createAt(name, secretPath, value)));
 
   const createAt = (name: string, secretPath: string, value: Uint8Array) =>
     crypto.uuidV4().pipe(
@@ -345,7 +354,7 @@ export const make = Effect.gen(function* () {
     );
 
   const remove: ServerSecretStore["Service"]["remove"] = (name) =>
-    resolveSecretPath(name).pipe(
+    resolvePath(name).pipe(
       Effect.flatMap((secretPath) =>
         fileSystem.remove(secretPath).pipe(
           Effect.catch((cause) =>

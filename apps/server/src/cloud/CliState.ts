@@ -27,15 +27,14 @@ export const readCliDesiredCloudLink = Effect.gen(function* () {
   return Option.isSome(yield* secrets.get(CLOUD_CLI_DESIRED_LINK_SECRET));
 });
 
+export const decodeCliDesiredLinkMode = (value: Option.Option<Uint8Array>): CliDesiredLinkMode =>
+  Option.isSome(value) && new TextDecoder().decode(value.value) === "publish_only"
+    ? "publish_only"
+    : "managed";
+
 export const readCliDesiredLinkMode = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
-  const value = yield* secrets.get(CLOUD_CLI_DESIRED_LINK_SECRET);
-  if (Option.isNone(value)) {
-    return "managed" as CliDesiredLinkMode;
-  }
-  return new TextDecoder().decode(value.value) === "publish_only"
-    ? ("publish_only" as CliDesiredLinkMode)
-    : ("managed" as CliDesiredLinkMode);
+  return decodeCliDesiredLinkMode(yield* secrets.get(CLOUD_CLI_DESIRED_LINK_SECRET));
 });
 
 export const setCliDesiredCloudLink = Effect.fn("cloud.cli_state.set_desired")(function* (

@@ -62,30 +62,59 @@ export const connectEnabled = (link: {
   // The server starts no tunnel for a CLI publish-only link, even with an old tunnel config.
   !link.revoked && (link.cliDesired ? link.cliMode === "managed" : link.managedTunnel);
 
-const readAccessSettings = Effect.fn("cli.up.read_access_settings")(function* () {
+const readStoredAccess = Effect.gen(function* () {
+  const { get } = yield* ServerSecretStore.ServerSecretStore;
+  return {
+    get,
+    cliDesired: yield* CliState.readCliDesiredCloudLink,
+    cliMode: yield* CliState.readCliDesiredLinkMode,
+  };
+});
+
+const readOnlyAccess = Effect.gen(function* () {
+  const get = yield* ServerSecretStore.makeSecretReader;
+  const desired = yield* get(CliState.CLOUD_CLI_DESIRED_LINK_SECRET);
+  return {
+    get,
+    cliDesired: Option.isSome(desired),
+    cliMode: CliState.decodeCliDesiredLinkMode(desired),
+  };
+});
+
+const readAccessSettings = Effect.fn("cli.up.read_access_settings")(function* <R>(
+  reader: Effect.Effect<
+    {
+      get: ServerSecretStore.ServerSecretStore["Service"]["get"];
+      cliDesired: boolean;
+      cliMode: CliState.CliDesiredLinkMode;
+    },
+    ServerSecretStore.SecretStoreError,
+    R
+  >,
+) {
   const { baseDir } = yield* ServerConfig.ServerConfig;
   const { entries } = yield* CliService.readServiceEnv(baseDir);
   // Parsed as the server parses it.
   const lan = yield* Config.Boolean("T3CODE_LAN")
     .pipe(Config.option)
     .parse(ConfigProvider.fromEnv({ env: entries }));
-  const secrets = yield* ServerSecretStore.ServerSecretStore;
-  const connectRevoked =
-    hasCloudPublicConfig && Option.isSome(yield* secrets.get(CLOUD_LINK_REVOKED));
-  const connect = hasCloudPublicConfig
-    ? connectEnabled({
-        cliDesired: yield* CliState.readCliDesiredCloudLink,
-        cliMode: yield* CliState.readCliDesiredLinkMode,
-        managedTunnel: Option.isSome(yield* secrets.get(CLOUD_ENDPOINT_RUNTIME_CONFIG)),
-        revoked: connectRevoked,
-      })
-    : null;
-  return { connect, connectRevoked, lan, host: entries.T3CODE_HOST };
+  const host = entries.T3CODE_HOST;
+  if (!hasCloudPublicConfig) return { connect: null, connectRevoked: false, lan, host };
+
+  const { get, cliDesired, cliMode } = yield* reader;
+  const connectRevoked = Option.isSome(yield* get(CLOUD_LINK_REVOKED));
+  const connect = connectEnabled({
+    cliDesired,
+    cliMode,
+    managedTunnel: Option.isSome(yield* get(CLOUD_ENDPOINT_RUNTIME_CONFIG)),
+    revoked: connectRevoked,
+  });
+  return { connect, connectRevoked, lan, host };
 });
 
 const readSetup = Effect.fn("cli.up.read_setup")(function* () {
   const service = yield* (yield* BootService.BootService).status;
-  const settings = yield* readAccessSettings();
+  const settings = yield* readAccessSettings(readStoredAccess);
   // Another home's service doesn't read this home's service.env.
   const servesThisHome = service.installed && service.otherBaseDir === undefined;
   return {
@@ -582,24 +611,21 @@ export const statusCommand = Command.make("status", {
   ]),
   Command.withHandler(
     Effect.fn("cli.status")(function* (flags) {
+      const managed = yield* CliService.isLinuxIntegrationDisabled;
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
         quietLogs: flags.json,
+        readOnly: managed,
       });
-      if (yield* CliService.isLinuxIntegrationDisabled) {
+      if (managed) {
         const statePath = config.serverRuntimeStatePath;
         const state = yield* readLiveServerRuntimeState(statePath);
         const runningServer = Option.match(
-          Option.filter(
-            state,
-            ({ ownerId }) => ownerId === undefined || isServerOwnershipHeld(statePath),
-          ),
+          Option.filter(state, () => isServerOwnershipHeld(statePath)),
           { onNone: () => null, onSome: ({ pid, origin }) => ({ pid, origin }) },
         );
         if (flags.json) {
-          const settings = yield* readAccessSettings().pipe(
-            Effect.provide(
-              ServerSecretStore.layer.pipe(Layer.provideMerge(ServerConfig.layer(config))),
-            ),
+          const settings = yield* readAccessSettings(readOnlyAccess).pipe(
+            Effect.provide(ServerConfig.layer(config)),
           );
           return yield* Console.log(managedStatusJson(settings, runningServer));
         }

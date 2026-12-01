@@ -18,6 +18,7 @@ import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
+import { CLOUD_ENDPOINT_RUNTIME_CONFIG, CLOUD_LINK_REVOKED } from "../cloud/config.ts";
 import { hasCloudPublicConfig } from "../cloud/publicConfig.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import {
@@ -164,12 +165,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
   afterEach(() => vi.restoreAllMocks());
 
   it.effect.each([
-    { json: false, locked: true },
-    { json: true, locked: true },
-    { json: true, locked: false },
+    { json: false, locked: true, ownerId: "test-owner", secrets: "absent" },
+    { json: false, locked: false, ownerId: undefined, secrets: "absent" },
+    { json: true, locked: true, ownerId: "test-owner", secrets: "absent" },
+    { json: true, locked: false, ownerId: "test-owner", secrets: "linked" },
+    { json: true, locked: false, ownerId: undefined, secrets: "revoked" },
+    { json: true, locked: false, ownerId: undefined, secrets: "absent" },
   ])(
-    "reports managed status without calling the T3 service backend (json=$json, locked=$locked)",
-    ({ json, locked }) =>
+    "reads managed status without writes or service calls (json=$json, locked=$locked, owner=$ownerId, secrets=$secrets)",
+    ({ json, locked, ownerId, secrets }) =>
       Effect.gen(function* () {
         const backend = vi.spyOn(BootService, "layer");
         const spawn = vi.fn(() => Effect.die("unexpected process spawn"));
@@ -191,16 +195,45 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         if (locked) yield* holdServerOwnershipLock(statePath);
         yield* persistServerRuntimeState({
           path: statePath,
-          state: { ...state, ownerId: "test-owner" },
+          state: { ...state, ...(ownerId === undefined ? {} : { ownerId }) },
         });
+        const secretsDir = `${baseDir}/userdata/secrets`;
+        if (secrets !== "absent") {
+          yield* fs.makeDirectory(secretsDir);
+          yield* fs.writeFileString(`${secretsDir}/${CLOUD_ENDPOINT_RUNTIME_CONFIG}.bin`, "{}");
+          if (secrets === "revoked") {
+            yield* fs.writeFileString(`${secretsDir}/${CLOUD_LINK_REVOKED}.bin`, "1");
+          }
+        }
+        for (const dir of [
+          baseDir,
+          `${baseDir}/userdata`,
+          ...(secrets === "absent" ? [] : [secretsDir]),
+        ]) {
+          yield* Effect.acquireRelease(fs.chmod(dir, 0o555), () =>
+            fs.chmod(dir, 0o700).pipe(Effect.orDie),
+          );
+        }
 
         const env = { T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION: "1" };
         const args = ["--base-dir", baseDir, ...(json ? ["--json"] : [])];
+        const unexpectedWrite = () => Effect.die("status attempted a filesystem write");
         const lines = yield* Command.runWith(statusCommand, { version: packageJson.version })(
           args,
         ).pipe(
           Effect.andThen(TestConsole.logLines),
           Effect.provideService(HostProcess.Environment, env),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            makeDirectory: unexpectedWrite,
+            chmod: unexpectedWrite,
+            writeFile: unexpectedWrite,
+            writeFileString: unexpectedWrite,
+            readFile: (path) =>
+              !hasCloudPublicConfig && path.startsWith(`${secretsDir}/`)
+                ? Effect.die("status looked up a secret without public cloud configuration")
+                : fs.readFile(path),
+          }),
           Effect.provideService(
             ChildProcessSpawner.ChildProcessSpawner,
             ChildProcessSpawner.make(spawn),
@@ -228,12 +261,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
               installedVersion: null,
               otherBaseDir: null,
             },
-            connect: hasCloudPublicConfig ? { enabled: false, revoked: false } : null,
+            connect: hasCloudPublicConfig
+              ? { enabled: secrets === "linked", revoked: secrets === "revoked" }
+              : null,
             lan: { enabled: true, inheritedDefault: false, hostOverride: "192.0.2.1" },
             runningServer: locked ? { pid: state.pid, origin: state.origin } : null,
           });
-        } else {
+        } else if (locked) {
           expect(output).toContain(state.origin);
+        } else {
+          expect(output).toContain("No live M3 Code server");
         }
       }),
   );
