@@ -168,82 +168,179 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
     }),
   );
 
-  it.effect("removes baseDir, userdata, caches, app data, and desktop CLI shim with --all --yes", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const homeDir = yield* fs.makeTempDirectoryScoped({ prefix: "m3-uninstall-all-home-" });
-      const baseDir = path.join(homeDir, ".m3");
-      const userdataFile = path.join(baseDir, "userdata", "statev2.sqlite");
-      const cacheFile = path.join(homeDir, ".cache", "m3code", "cache.bin");
-      const configFile = path.join(homeDir, ".config", "t3code-v2", "Preferences");
-      const desktopShim = path.join(homeDir, ".local", "bin", "t3");
-      const unrelatedFile = path.join(homeDir, "keep-me.txt");
+  it.effect(
+    "removes baseDir, userdata, caches, app data, and desktop CLI shim with --all --yes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const homeDir = yield* fs.makeTempDirectoryScoped({ prefix: "m3-uninstall-all-home-" });
+        const baseDir = path.join(homeDir, ".m3");
+        const userdataFile = path.join(baseDir, "userdata", "statev2.sqlite");
+        const cacheFile = path.join(homeDir, ".cache", "m3code", "cache.bin");
+        const configFile = path.join(homeDir, ".config", "t3code-v2", "Preferences");
+        const desktopShim = path.join(homeDir, ".local", "bin", "t3");
+        const unrelatedFile = path.join(homeDir, "keep-me.txt");
 
-      for (const file of [userdataFile, cacheFile, configFile, desktopShim, unrelatedFile]) {
-        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
-      }
-      yield* fs.writeFileString(userdataFile, "sqlite");
-      yield* fs.writeFileString(cacheFile, "cache");
-      yield* fs.writeFileString(configFile, "{}");
-      yield* fs.writeFileString(
-        desktopShim,
-        "#!/bin/sh\n# Written by M3 Code: runs the desktop app's bundled t3 CLI.\n",
-      );
-      yield* fs.writeFileString(unrelatedFile, "untouched");
+        for (const file of [userdataFile, cacheFile, configFile, desktopShim, unrelatedFile]) {
+          yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        }
+        yield* fs.writeFileString(userdataFile, "sqlite");
+        yield* fs.writeFileString(cacheFile, "cache");
+        yield* fs.writeFileString(configFile, "{}");
+        yield* fs.writeFileString(
+          desktopShim,
+          "#!/bin/sh\n# Written by M3 Code: runs the desktop app's bundled t3 CLI.\n",
+        );
+        yield* fs.writeFileString(unrelatedFile, "untouched");
 
-      const uninstalls: Array<true> = [];
-      vi.spyOn(BootService, "layer").mockReturnValue(
-        Layer.succeed(
-          BootService.BootService,
-          BootService.BootService.of({
-            status: Effect.succeed({
-              supported: true,
-              installed: true,
-              current: true,
-              installedBaseDir: baseDir,
-              unitPath: path.join(homeDir, ".config/systemd/user/m3code.service"),
-              logPath: path.join(baseDir, "userdata/logs/boot-service.log"),
+        const uninstalls: Array<true> = [];
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.succeed({
+                supported: true,
+                installed: true,
+                current: true,
+                installedBaseDir: baseDir,
+                unitPath: path.join(homeDir, ".config/systemd/user/m3code.service"),
+                logPath: path.join(baseDir, "userdata/logs/boot-service.log"),
+              }),
+              withStopped: (operation) => operation,
+              restart: Effect.die("unexpected restart"),
+              install: () => Effect.die("unexpected install"),
+              uninstall: Effect.sync(() => {
+                uninstalls.push(true);
+                return true;
+              }),
             }),
-            withStopped: (operation) => operation,
-            restart: Effect.die("unexpected restart"),
-            install: () => Effect.die("unexpected install"),
-            uninstall: Effect.sync(() => {
-              uninstalls.push(true);
-              return true;
-            }),
-          }),
-        ),
-      );
-
-      const output = yield* Command.runWith(uninstallCommand, { version: packageJson.version })([
-        "--base-dir",
-        baseDir,
-        "--all",
-        "--yes",
-      ]).pipe(
-        Effect.andThen(TestConsole.logLines),
-        Effect.map((lines) => lines.join("\n")),
-        Effect.provideService(HostProcess.Platform, "linux"),
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
-        Effect.provideService(HostProcess.Environment, {}),
-        Effect.provideService(HostProcess.IsExecutable, false),
-        Effect.provide(
-          Layer.mergeAll(
-            ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
-            Layer.fresh(TestConsole.layer),
           ),
-        ),
-      );
+        );
 
-      assert.deepStrictEqual(uninstalls, [true]);
-      assert.isFalse(yield* fs.exists(baseDir));
-      assert.isFalse(yield* fs.exists(path.join(homeDir, ".cache", "m3code")));
-      assert.isFalse(yield* fs.exists(path.join(homeDir, ".config", "t3code-v2")));
-      assert.isFalse(yield* fs.exists(desktopShim));
-      assert.isTrue(yield* fs.exists(unrelatedFile));
-      assert.include(output, "M3 Code has been completely uninstalled.");
-    }),
+        const output = yield* Command.runWith(uninstallCommand, { version: packageJson.version })([
+          "--base-dir",
+          baseDir,
+          "--all",
+          "--yes",
+        ]).pipe(
+          Effect.andThen(TestConsole.logLines),
+          Effect.map((lines) => lines.join("\n")),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, homeDir),
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(HostProcess.IsExecutable, false),
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+
+        assert.deepStrictEqual(uninstalls, [true]);
+        assert.isFalse(yield* fs.exists(baseDir));
+        assert.isFalse(yield* fs.exists(path.join(homeDir, ".cache", "m3code")));
+        assert.isFalse(yield* fs.exists(path.join(homeDir, ".config", "t3code-v2")));
+        assert.isFalse(yield* fs.exists(desktopShim));
+        assert.isTrue(yield* fs.exists(unrelatedFile));
+        assert.include(output, "M3 Code has been completely uninstalled.");
+      }),
+  );
+
+  it.effect.each(["1", "true"] as const)(
+    "refuses unmanaged --all uninstall when T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION=%s without touching T3 Code or M3 files",
+    (optOutValue) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const homeDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "m3-uninstall-guarded-home-",
+        });
+        const baseDir = path.join(homeDir, ".local", "share", "m3code-native");
+        const m3Userdata = path.join(baseDir, "userdata", "statev2.sqlite");
+        const m3Cache = path.join(homeDir, ".cache", "m3code", "cache.bin");
+        const m3DesktopShim = path.join(homeDir, ".local", "bin", "m3");
+        const m3UrlHandler = path.join(
+          homeDir,
+          ".local",
+          "share",
+          "applications",
+          "m3code-url-handler.desktop",
+        );
+        const t3Launcher = path.join(homeDir, ".local", "bin", "t3");
+        const t3Prefs = path.join(homeDir, ".config", "t3code-v2", "Preferences");
+        const t3Cache = path.join(homeDir, ".cache", "t3code-v2", "cache.bin");
+        const t3UrlHandler = path.join(
+          homeDir,
+          ".local",
+          "share",
+          "applications",
+          "t3code-url-handler.desktop",
+        );
+
+        const files: ReadonlyArray<readonly [string, string]> = [
+          [m3Userdata, "m3-sqlite"],
+          [m3Cache, "m3-cache"],
+          [
+            m3DesktopShim,
+            "#!/bin/sh\n# Written by M3 Code: runs the desktop app's bundled t3 CLI.\n",
+          ],
+          [m3UrlHandler, "[Desktop Entry]\nName=M3 Code\n"],
+          [t3Launcher, "#!/bin/sh\n# Written by T3 Code: runs the desktop app's bundled t3 CLI.\n"],
+          [t3Prefs, '{"theme":"t3"}'],
+          [t3Cache, "t3-cache"],
+          [t3UrlHandler, "[Desktop Entry]\nName=T3 Code\n"],
+        ];
+
+        for (const [file, content] of files) {
+          yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+          yield* fs.writeFileString(file, content);
+        }
+
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.die("unexpected status check"),
+              withStopped: (operation) => operation,
+              restart: Effect.die("unexpected restart"),
+              install: () => Effect.die("unexpected install"),
+              uninstall: Effect.die("unexpected uninstall"),
+            }),
+          ),
+        );
+
+        const env = { T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION: optOutValue };
+        const result = yield* Command.runWith(uninstallCommand, { version: packageJson.version })([
+          "--base-dir",
+          baseDir,
+          "--all",
+          "--yes",
+        ]).pipe(
+          Effect.result,
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, homeDir),
+          Effect.provideService(HostProcess.Environment, env),
+          Effect.provideService(HostProcess.IsExecutable, false),
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+
+        assert.equal(result._tag, "Failure");
+        if (result._tag === "Failure") {
+          assert.include(String(result.failure), "T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION");
+          assert.include(String(result.failure), "T3 Code");
+        }
+        for (const [file, expected] of files) {
+          assert.isTrue(yield* fs.exists(file), `expected ${file} to remain untouched`);
+          assert.equal(yield* fs.readFileString(file), expected);
+        }
+      }),
   );
 });
 

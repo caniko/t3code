@@ -67,11 +67,7 @@ const APP_DATA_PROFILE_NAMES = [
   "T3 Code (Dev)",
 ] as const;
 
-const MAC_APP_BUNDLES = [
-  "M3 Code.app",
-  "M3 Code (Beta).app",
-  "M3 Code (Nightly).app",
-] as const;
+const MAC_APP_BUNDLES = ["M3 Code.app", "M3 Code (Beta).app", "M3 Code (Nightly).app"] as const;
 
 const MAC_CACHE_NAMES = [
   "com.m3code.m3code",
@@ -456,14 +452,25 @@ const logOtherHomeService = (plan: UninstallPlan) =>
         `The M3 Code service serves ${plan.otherHomeService}, so it was not removed. Pass \`${BootService.formatBootServiceBaseDirOption(plan.otherHomeService)}\` to remove it.`,
       );
 
+function isLinuxIntegrationDisabled(env: Readonly<Record<string, string | undefined>>): boolean {
+  const raw = env.T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on" || raw === "y";
+}
+
 const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
   readonly baseDir: string;
   readonly complete: boolean;
   readonly assumeYes: boolean;
 }) {
+  const environment = yield* HostProcess.Environment;
+  if (isLinuxIntegrationDisabled(environment)) {
+    return yield* new CliUninstallError({
+      reason:
+        "Refusing unmanaged uninstall while T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION is enabled: this M3 Code installation is managed externally (for example by Nix or Home Manager) and coexists with T3 Code. Remove the package through your package manager instead.",
+    });
+  }
   const fs = yield* FileSystem.FileSystem;
   const platform = yield* HostProcess.Platform;
-  const environment = yield* HostProcess.Environment;
   const service = yield* BootService.BootService;
   const plan = yield* planUninstall({ baseDir: input.baseDir, complete: input.complete });
 
@@ -547,25 +554,21 @@ const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
     yield* Console.log(`Removed ${launcher}.`);
   }
   for (const shim of plan.desktopShims) {
-    yield* fs
-      .remove(shim, { force: true })
-      .pipe(
-        Effect.mapError(
-          () =>
-            new CliUninstallError({
-              reason: `Could not remove the desktop CLI launcher at ${shim}.`,
-            }),
-        ),
-      );
+    yield* fs.remove(shim, { force: true }).pipe(
+      Effect.mapError(
+        () =>
+          new CliUninstallError({
+            reason: `Could not remove the desktop CLI launcher at ${shim}.`,
+          }),
+      ),
+    );
     yield* Console.log(`Removed ${shim}.`);
   }
   for (const target of plan.completePaths) {
     yield* fs
       .remove(target, { recursive: true, force: true })
       .pipe(
-        Effect.mapError(
-          () => new CliUninstallError({ reason: `Could not remove ${target}.` }),
-        ),
+        Effect.mapError(() => new CliUninstallError({ reason: `Could not remove ${target}.` })),
       );
     yield* Console.log(`Removed ${target}.`);
   }
