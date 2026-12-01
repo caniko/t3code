@@ -11,6 +11,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
 import * as DesktopCliShim from "./DesktopCliShim.ts";
+import * as DesktopConfig from "./DesktopConfig.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
 const environmentFor = (
@@ -94,6 +95,61 @@ const fakePowerShell = (initial: string, inherited: Record<string, string> = {})
 };
 
 it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
+  it.effect("leaves a fresh Linux install untouched when integration is disabled", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const command = yield* commandIn({ home }).pipe(
+        Effect.provide(DesktopConfig.layerTest({ T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION: "1" })),
+      );
+      yield* command.installOnFirstLaunch;
+      expect(yield* fs.readDirectory(home)).toEqual([".t3"]);
+      expect(yield* fs.readDirectory(path.join(home, ".t3", "userdata"))).toEqual([]);
+    }),
+  );
+
+  it.effect("does not manage an existing Linux CLI command when integration is disabled", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const launcher = path.join(home, ".t3", "bin", "t3");
+      const link = path.join(home, ".local", "bin", "t3");
+      const zshrc = path.join(home, ".zshrc");
+      const contents = `#!/bin/sh\n# ${DesktopCliShim.MARKER}\n`;
+      yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
+      yield* fs.makeDirectory(path.dirname(link), { recursive: true });
+      yield* fs.writeFileString(launcher, contents);
+      yield* fs.symlink(launcher, link);
+      yield* fs.writeFileString(zshrc, "# mine");
+      const command = yield* commandIn({ home }).pipe(
+        Effect.provide(DesktopConfig.layerTest({ T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION: "1" })),
+      );
+
+      expect(yield* command.state).toEqual({
+        supported: false,
+        installedPath: null,
+        onPath: false,
+        launcherPath: null,
+      });
+      for (const action of [command.install, command.uninstall, command.addToPath]) {
+        expect(yield* Effect.flip(action)).toMatchObject({
+          _tag: "DesktopCliCommandError",
+          message: "The t3 command is managed by your Linux package.",
+        });
+      }
+      yield* command.installOnFirstLaunch;
+
+      expect(yield* fs.readLink(link)).toBe(launcher);
+      expect(yield* fs.readDirectory(path.dirname(link))).toEqual(["t3"]);
+      expect(yield* fs.readFileString(launcher)).toBe(contents);
+      expect(yield* fs.readFileString(zshrc)).toBe("# mine");
+      expect(yield* fs.exists(path.join(home, "bin"))).toBe(false);
+      expect(yield* fs.readDirectory(path.join(home, ".t3", "userdata"))).toEqual([]);
+    }),
+  );
+
   it.effect("links the launcher onto PATH and removes only that link", () =>
     Effect.gen(function* () {
       const env: NodeJS.ProcessEnv = { PATH: "", SHELL: "/bin/zsh" };

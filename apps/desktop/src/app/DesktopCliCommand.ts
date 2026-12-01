@@ -18,6 +18,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { pathSetup, readUserLoginShell } from "@t3tools/shared/shell";
 
 import * as DesktopCliShim from "./DesktopCliShim.ts";
+import { disableLinuxIntegration } from "./DesktopConfig.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
 
@@ -27,6 +28,13 @@ export class DesktopCliCommandError extends Schema.TaggedError<DesktopCliCommand
   "DesktopCliCommandError",
   { message: Schema.String },
 ) {}
+
+const unsupportedState: DesktopCliCommandState = {
+  supported: false,
+  installedPath: null,
+  onPath: false,
+  launcherPath: null,
+};
 
 const userCandidates = (home: string) => [`${home}/.local/bin`, `${home}/bin`];
 
@@ -79,6 +87,18 @@ export class DesktopCliCommand extends Context.Service<
 
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const fail = (message: string) => new DesktopCliCommandError({ message });
+  if (environment.platform === "linux" && (yield* disableLinuxIntegration)) {
+    const disabled = Effect.fail(fail("The t3 command is managed by your Linux package."));
+    return DesktopCliCommand.of({
+      state: Effect.succeed(unsupportedState),
+      install: disabled,
+      uninstall: disabled,
+      addToPath: disabled,
+      installOnFirstLaunch: Effect.void,
+    });
+  }
+
   const fs = yield* FileSystem.FileSystem;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   // Read the live env: shell discovery patches PATH after startup, and Windows variable
@@ -91,7 +111,6 @@ export const make = Effect.gen(function* () {
   const ownedPathMarker = path.join(environment.stateDir, "cli-command-path-entry");
   const firstLaunchMarker = path.join(environment.stateDir, "cli-command-first-launch");
 
-  const fail = (message: string) => new DesktopCliCommandError({ message });
   const exists = (target: string) => fs.exists(target).pipe(Effect.orElseSucceed(() => false));
   // Read before this launch writes either one: an app that ran before left its launcher or
   // settings. Its user may have removed t3 or chosen another, so only Settings installs there.
@@ -235,9 +254,7 @@ export const make = Effect.gen(function* () {
     );
 
   const state: DesktopCliCommand["Service"]["state"] = Effect.gen(function* () {
-    if (!environment.isPackaged) {
-      return { supported: false, installedPath: null, onPath: false, launcherPath: null } as const;
-    }
+    if (!environment.isPackaged) return unsupportedState;
     const launcherPath = (yield* exists(launcher)) ? launcher : null;
     const found = yield* installedAt;
     // Our link into another T3 home is not this app's command; Install updates it in place.
@@ -272,14 +289,7 @@ export const make = Effect.gen(function* () {
         ? {}
         : { pathSetup: { file: setup.file, added: yield* hasLine(setup) } }),
     };
-  }).pipe(
-    Effect.orElseSucceed(() => ({
-      supported: false,
-      installedPath: null,
-      onPath: false,
-      launcherPath: null,
-    })),
-  );
+  }).pipe(Effect.orElseSucceed(() => unsupportedState));
 
   const ensureLauncher = DesktopCliShim.install.pipe(
     Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),

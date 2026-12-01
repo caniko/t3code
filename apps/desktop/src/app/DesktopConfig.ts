@@ -13,6 +13,8 @@ export const trimmedString = (name: string) =>
 const optionalBoolean = (name: string) =>
   Config.Boolean(name).pipe(Config.option, Config.map(Option.getOrElse(() => false)));
 
+export const disableLinuxIntegration = optionalBoolean("T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION");
+
 const commaSeparatedStrings = (name: string) =>
   trimmedString(name).pipe(
     Config.map(

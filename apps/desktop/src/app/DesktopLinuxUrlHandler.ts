@@ -9,6 +9,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as DesktopAssets from "./DesktopAssets.ts";
+import { disableLinuxIntegration } from "./DesktopConfig.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
 
@@ -325,8 +326,9 @@ export const make = Effect.gen(function* () {
     ),
   );
 
+  const integrationDisabled = environment.platform === "linux" && (yield* disableLinuxIntegration);
   const register = Effect.gen(function* () {
-    if (environment.platform !== "linux") {
+    if (environment.platform !== "linux" || integrationDisabled) {
       return;
     }
     yield* writeDesktopEntry;

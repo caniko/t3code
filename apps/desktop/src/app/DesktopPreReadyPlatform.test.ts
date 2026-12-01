@@ -78,6 +78,31 @@ describe("DesktopPreReadyPlatform", () => {
     symlinkSyncMock.mockReset();
   });
 
+  it.effect.each(["1", "true"])("does not write desktop integration files with %s", (optOut) => {
+    vi.stubEnv("VITE_DEV_SERVER_URL", "");
+    getSwitchValueMock.mockReturnValue("");
+    return Effect.gen(function* () {
+      yield* DesktopPreReadyPlatform.make;
+      assert.equal(mkdirSyncMock.mock.calls.length, 0);
+      assert.equal(writeFileSyncMock.mock.calls.length, 0);
+      assert.equal(copyFileSyncMock.mock.calls.length, 0);
+      assert.equal(symlinkSyncMock.mock.calls.length, 0);
+      assert.isFalse(execFileSyncMock.mock.calls.some(([command]) => command === "xdg-mime"));
+      assert.equal(setDesktopNameMock.mock.calls.length, 1);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provide(
+        DesktopConfig.layerTest({
+          T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION: optOut,
+          XDG_DATA_HOME: "/xdg",
+          APPIMAGE: "/Applications/current.AppImage",
+          APPIMAGE_SILENT_INSTALL: "true",
+        }),
+      ),
+      Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())),
+    );
+  });
+
   it.effect("persists Linux scaling synchronously across relaunches and settings rewrites", () => {
     vi.stubEnv("T3CODE_HOME", "/isolated");
     vi.stubEnv("VITE_DEV_SERVER_URL", "");
