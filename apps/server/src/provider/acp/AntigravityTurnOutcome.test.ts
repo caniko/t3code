@@ -5,6 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { ProtobufWriter } from "effect/protobuf";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
@@ -43,6 +44,32 @@ const BAD_GATEWAY_ERROR = Buffer.concat([
   ),
   Buffer.from("\nThe model is currently unreachable."),
 ]);
+const VERIFICATION_URL =
+  "https://accounts.google.com/v3/signin/continue?plt=fixture&flowName=GlifWebSignIn";
+const CLASSIC_VERIFICATION_URL =
+  "https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=fixture&flowName=GlifWebSignIn";
+const verificationError = (url: string | undefined, compact = false) => {
+  const response = {
+    error: {
+      code: 403,
+      details: [
+        { "@type": "type.googleapis.com/google.rpc.Help", links: [] },
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          domain: "cloudcode-pa.googleapis.com",
+          metadata: { validation_url: url },
+          reason: "VALIDATION_REQUIRED",
+        },
+      ],
+      message: "Verify your account to continue.",
+      status: "PERMISSION_DENIED",
+    },
+  };
+  const body = compact ? JSON.stringify(response) : JSON.stringify(response, null, 2);
+  return errorPayload(
+    `Verification Required\u0012PERMISSION_DENIED (code 403): Verify your account to continue.\u001aHTTP 403 Forbidden\n\n${body}\n`,
+  );
+};
 // Vertex Claude rejects a resumed history whose saved thinking block lost its signature.
 const MISSING_SIGNATURE_ERROR = errorPayload(
   'Error 400, Message: {"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0.thinking.signature: Field required"},"request_id":"req_vrtx_test"}, Status: INVALID_ARGUMENT, Details: []',
@@ -61,12 +88,66 @@ const STATUS_NOT_FOUND_ERROR = Buffer.concat([
   ),
 ]);
 // Antigravity 1.5 states the quota reset only as a Go duration in its message.
-const STATUS_QUOTA_ERROR = Buffer.concat([
+const STATUS_QUOTA_MESSAGE_RESET_ERROR = Buffer.concat([
   Buffer.from([0x12, 0x6e]),
   Buffer.from(
     "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m42s.",
   ),
 ]);
+const STATUS_QUOTA_ERROR = Buffer.concat([
+  Buffer.from([0x12, 0x68]),
+  Buffer.from(
+    'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 11m36s.\u001a\u0080\u0005HTTP 429 Too Many Requests\n\n{\n  "error": {\n    "code": 429,\n    "details": [\n      {\n        "@type": "type.googleapis.com/google.rpc.ErrorInfo",\n        "domain": "cloudcode-pa.googleapis.com",\n        "metadata": {\n          "model": "gemini-4-neon-high",\n          "quotaResetDelay": "11m36.055910958s",\n          "quotaResetTimeStamp": "2026-11-21T04:36:37Z"\n        },\n        "reason": "QUOTA_EXHAUSTED"\n      },\n      {\n        "@type": "type.googleapis.com/google.rpc.RetryInfo",\n        "retryDelay": "696.055910958s"\n      }\n    ],\n    "message": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 11m36s.",\n    "status": "RESOURCE_EXHAUSTED"\n  }\n}',
+  ),
+]);
+const STATUS_QUOTA_DELAY_ERROR = Buffer.concat([
+  Buffer.from([0x12, 0x68]),
+  Buffer.from(
+    'RESOURCE_EXHAUSTED (code 429): Individual quota reached.\u001a\u0080\u0002HTTP 429 Too Many Requests\n\n{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"42s"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"11m36.055910958s","quotaResetTimeStamp":"1970-01-01T00:00:00Z"}}],"status":"RESOURCE_EXHAUSTED"}}',
+  ),
+]);
+const STATUS_QUOTA_ZERO_DELAY_ERROR = Buffer.concat([
+  Buffer.from([0x12, 0x68]),
+  Buffer.from(
+    'RESOURCE_EXHAUSTED (code 429): Individual quota reached.\u001a\u0080\u0002HTTP 429 Too Many Requests\n\n{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"0s","quotaResetTimeStamp":"1970-01-01T00:00:00Z"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"42s"}],"status":"RESOURCE_EXHAUSTED"}}',
+  ),
+]);
+const STATUS_RATE_LIMIT_ERROR = Buffer.concat([
+  // 0x4e (78 = 'N') is the protobuf length varint of the status string and must not corrupt status.
+  Buffer.from([0x12, 0x4e]),
+  Buffer.from(
+    'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\u001a\u0080\u0002HTTP 429 Too Many Requests\n\n{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"42s"}],"status":"RESOURCE_EXHAUSTED"}}',
+  ),
+]);
+const POOL_DENIAL = "request failed (code 429): all eligible accounts are rate limited";
+const GOOGLE_POOL_DENIAL = "RESOURCE_EXHAUSTED (code 429): all eligible accounts are rate limited";
+const verifiedRoute = "a".repeat(64);
+const poolQuotaPayload = (
+  message: string,
+  body = JSON.stringify({ type: "error", error: { type: "usage_limit_reached", message } }),
+  summary = message,
+  diagnostic = `HTTP 429 Too Many Requests\n\n${body}`,
+) => {
+  const { Len } = ProtobufWriter.WireType;
+  return ProtobufWriter.make()
+    .tag(24, Len)
+    .fork()
+    .tag(3, Len)
+    .fork()
+    .tag(1, Len)
+    .string("Agent execution terminated due to error.")
+    .tag(2, Len)
+    .string(message)
+    .tag(3, Len)
+    .string(diagnostic)
+    .tag(5, Len)
+    .string(body)
+    .tag(9, Len)
+    .string(summary)
+    .join()
+    .join()
+    .finish();
+};
 // The model's reply quoting the agent's quota notice is an ordinary planner response.
 const QUOTED_NOTICE = Buffer.from(
   "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 1 hour.",
@@ -99,10 +180,10 @@ describe("watchAntigravityPromptOutcome", () => {
       const turn = (
         steps: ReadonlyArray<readonly [number, Uint8Array]>,
         result: EffectAcpSchema.PromptResponse = { stopReason: "end_turn" },
-        options?: { readonly retired?: boolean },
+        options?: { readonly retired?: boolean; readonly fleetixPoolQuotaRoute?: string },
       ) =>
         Effect.gen(function* () {
-          const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId, options);
           appendSteps(steps);
           return yield* check(result, options);
         });
@@ -132,7 +213,7 @@ describe("watchAntigravityPromptOutcome", () => {
       assert.deepInclude(
         (yield* turn([
           [USER_INPUT, input],
-          [ERROR_MESSAGE, STATUS_QUOTA_ERROR],
+          [ERROR_MESSAGE, STATUS_QUOTA_MESSAGE_RESET_ERROR],
         ]))?.failure,
         { class: "usage_limit", resetAt: "1970-01-01T00:04:42.000Z" },
       );
@@ -153,6 +234,195 @@ describe("watchAntigravityPromptOutcome", () => {
         yield* turn([
           [USER_INPUT, input],
           [ERROR_MESSAGE, RATE_LIMIT_ERROR],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message: "Resource has been exhausted (e.g. check quota).",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+          resetAt: "1970-01-01T00:00:42.000Z",
+        }),
+      );
+      const unrelated429 = "request failed (code 429): some other error";
+      const poolDenial = poolQuotaPayload(POOL_DENIAL);
+      for (const payload of [
+        poolDenial,
+        poolQuotaPayload(POOL_DENIAL, '{"quotaResetTimeStamp":"2026-11-23T18:00:00Z"}'),
+        poolQuotaPayload(POOL_DENIAL, '{"quotaResetDelay":"1h","retryDelay":"42s"}', unrelated429),
+        poolQuotaPayload(unrelated429, "", POOL_DENIAL),
+      ]) {
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [ERROR_MESSAGE, payload],
+          ]),
+          reusable({
+            class: "usage_limit",
+            message: POOL_DENIAL,
+            code: "FLEETIX_POOL_QUOTA",
+            retryable: true,
+          }),
+        );
+      }
+      const timestamp = "1970-01-01T01:00:00Z";
+      const value = `v1;retry_at=${timestamp};wire_model=gemini-4-neon`;
+      const headers = (values: unknown) => JSON.stringify({ "X-Fleetix-Pool-Quota": values });
+      const diagnostic = (json: string, status = "HTTP 429 Too Many Requests", newline = "\n") =>
+        [status, `Headers: ${json}`, "", "{}"].join(newline);
+      for (const [legacyTiming, padding] of [
+        [`"quotaResetTimeStamp":"${timestamp}"`, " ".repeat(16_384)],
+        ['"retryDelay":"42s"', " ".repeat(16_384)],
+        ['"retryDelay":"42s"', ""],
+      ] as const) {
+        const payload = poolQuotaPayload(
+          GOOGLE_POOL_DENIAL,
+          `{${legacyTiming}}${padding}`,
+          GOOGLE_POOL_DENIAL,
+          diagnostic(headers([value])),
+        );
+        const outcome = yield* turn(
+          [[ERROR_MESSAGE, padding === "" ? payload.subarray(0, -1) : payload]],
+          { stopReason: "refusal" },
+        );
+        assert.equal(outcome?.failure.class, "usage_limit");
+        assert.isUndefined(outcome?.failure.resetAt);
+      }
+      const poolOutcome = (
+        message: string,
+        http: string,
+        trustFleetixPoolQuotaHeader?: boolean,
+        retired = false,
+      ) =>
+        turn(
+          [
+            [
+              ERROR_MESSAGE,
+              poolQuotaPayload(
+                message,
+                '{"retryDelay":"42s","reason":"QUOTA_EXHAUSTED"}',
+                message,
+                http,
+              ),
+            ],
+          ],
+          { stopReason: "end_turn" },
+          {
+            ...(trustFleetixPoolQuotaHeader ? { fleetixPoolQuotaRoute: verifiedRoute } : {}),
+            retired,
+          },
+        );
+      for (const [message, http] of [
+        [POOL_DENIAL, diagnostic(headers([value]))],
+        [
+          GOOGLE_POOL_DENIAL,
+          diagnostic(headers([value]), "HTTP/1.1 429 Too Many Requests", "\r\n"),
+        ],
+      ] as const) {
+        const outcome = yield* poolOutcome(message, http, true);
+        assert.deepEqual(
+          outcome,
+          reusable({
+            class: "usage_limit",
+            message,
+            code: "FLEETIX_POOL_QUOTA",
+            retryable: true,
+            resetAt: "1970-01-01T01:00:00.000Z",
+            fleetixPoolQuotaRoute: verifiedRoute,
+          }),
+        );
+        assert.isUndefined((yield* poolOutcome(message, http))?.failure.resetAt);
+        assert.isUndefined((yield* poolOutcome(message, http, false))?.failure.resetAt);
+        assert.deepEqual(yield* poolOutcome(message, http, true, true), outcome);
+      }
+      for (const http of [
+        `HTTP 429 Too Many Requests\n\nHeaders: ${headers([value])}`,
+        `HTTP 429 Too Many Requests\nHeaders: ${headers([value])}`,
+        diagnostic(headers([value]), "HTTP 200 OK"),
+        diagnostic("{"),
+        diagnostic(headers(value)),
+        diagnostic(headers([value, value])),
+        diagnostic(`{"X-Fleetix-Pool-Quota":["${value}"],"x-fleetix-pool-quota":["${value}"]}`),
+        diagnostic(`{"X-Fleetix-Pool-Quota":["${value}"],"X-Fleetix-Pool-Quota":["${value}"]}`),
+        diagnostic(
+          `{"X-Fleetix-Pool-Quota":["${value}"],"\\u0058-Fleetix-Pool-Quota":["${value}"]}`,
+        ),
+        diagnostic(headers([value.replace("v1;", "v2;")])),
+        diagnostic(headers([`${value};wire_model=duplicate`])),
+        diagnostic(headers([`${value};unknown=1`])),
+        diagnostic(headers([value.replace("gemini-4-neon", "invalid model")])),
+        diagnostic(headers([value.replace("gemini-4-neon", "")])),
+        diagnostic(headers([value.replace(timestamp, "1970-01-01T01:00:00+00:00")])),
+        diagnostic(headers([value.replace(timestamp, "1970-01-01T24:00:00Z")])),
+        diagnostic(headers([value.replace(timestamp, "1969-12-31T23:59:59Z")])),
+        diagnostic(headers([value.replace(timestamp, "1970-01-01T00:00:00Z")])),
+        diagnostic(headers([value.replace(timestamp, "1970-01-08T00:00:00.001Z")])),
+      ]) {
+        const outcome = yield* poolOutcome(GOOGLE_POOL_DENIAL, http, true, true);
+        assert.equal(outcome?.failure.code, "FLEETIX_POOL_QUOTA");
+        assert.isUndefined(outcome?.failure.resetAt, http);
+      }
+      assert.isUndefined(yield* turn([]));
+      assert.isUndefined(yield* turn([[PLANNER_RESPONSE, poolDenial]]));
+      assert.isUndefined(
+        yield* turn([
+          [ERROR_MESSAGE, poolDenial],
+          [PLANNER_RESPONSE, reply],
+        ]),
+      );
+      for (const payload of [
+        poolQuotaPayload(`API error (attempt 2): ${POOL_DENIAL}`),
+        poolQuotaPayload(`${POOL_DENIAL} [diagnostic suffix]`),
+        poolQuotaPayload(unrelated429),
+        poolQuotaPayload(unrelated429, POOL_DENIAL),
+        poolDenial.subarray(0, -1),
+      ]) {
+        const outcome = yield* turn([[ERROR_MESSAGE, payload]]);
+        assert.equal(outcome?.failure.class, "provider_error");
+        assert.isNull(outcome?.failure.code);
+      }
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, STATUS_QUOTA_ERROR],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message: "You have reached your Antigravity quota for this period.",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+          resetAt: "2026-11-21T04:36:37.000Z",
+        }),
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, STATUS_QUOTA_DELAY_ERROR],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message: "You have reached your Antigravity quota for this period.",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+          resetAt: "1970-01-01T00:11:36.056Z",
+        }),
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, STATUS_QUOTA_ZERO_DELAY_ERROR],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message: "You have reached your Antigravity quota for this period.",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+          resetAt: "1970-01-01T00:00:42.000Z",
+        }),
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, STATUS_RATE_LIMIT_ERROR],
         ]),
         reusable({
           class: "usage_limit",
@@ -236,6 +506,34 @@ describe("watchAntigravityPromptOutcome", () => {
         ]))?.failure.retryable,
         false,
       );
+      // Google account verification errors surface the verified continuation link on both
+      // pretty-printed and compact HTTP bodies, while rejecting untrusted or malformed URLs.
+      for (const [url, compact, accepted] of [
+        [VERIFICATION_URL, false, true],
+        [CLASSIC_VERIFICATION_URL, true, true],
+        [undefined, false, false],
+        [
+          "https://accounts.google.com.example.invalid/v3/signin/continue?plt=fixture",
+          false,
+          false,
+        ],
+        ["https://accounts.google.com/v3/signin/continue?plt=fixture\u0007", false, false],
+      ] as const) {
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [ERROR_MESSAGE, verificationError(url, compact)],
+          ]),
+          reusable({
+            class: "permission_error",
+            message: "Verify your Google account, then retry this turn.",
+            code: "VALIDATION_REQUIRED",
+            retryable: false,
+            ...(accepted && url !== undefined ? { verificationUrl: url } : {}),
+          }),
+        );
+      }
+      assert.isUndefined(yield* turn([[PLANNER_RESPONSE, verificationError(VERIFICATION_URL)]]));
       // A saved thinking block without a valid signature fails every later prompt.
       for (const error of [MISSING_SIGNATURE_ERROR, INVALID_SIGNATURE_ERROR]) {
         const outcome = yield* turn([

@@ -8,6 +8,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
@@ -15,11 +16,12 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import {
   applyAntigravityAcpModelSelection,
-  antigravityClientInfo,
   antigravityPermissionDisposition,
+  antigravityServesT3Code,
   antigravitySessionMeta,
   antigravitySessionMode,
   buildAntigravityPrompt,
+  readAntigravityProfileMcpServers,
 } from "./AntigravityAcpSupport.ts";
 
 const modelConfig = {
@@ -58,35 +60,36 @@ function makeModelRuntime(
   };
 }
 
-describe("Antigravity release gates", () => {
+describe("antigravityServesT3Code", () => {
+  // The model manifest accepts the same `v` and `agy_acp_server_` prefixes.
   it.each([
-    { version: "1.5.0", ownName: false, advertisedAppend: false },
-    { version: "1.5.1", ownName: true, advertisedAppend: false },
-    { version: "1.5.7", ownName: true, advertisedAppend: true },
-    { version: undefined, ownName: false, advertisedAppend: false },
-    { version: "unknown", ownName: false, advertisedAppend: false },
-  ])(
-    "$version: advertised system append $advertisedAppend, own client name $ownName",
-    ({ version, ownName, advertisedAppend }) => {
-      const initialize = {
-        protocolVersion: 1,
-        ...(advertisedAppend
-          ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
-          : {}),
-        ...(version === undefined
-          ? {}
-          : { agentInfo: { name: "Antigravity ACP Server", version } }),
-      };
-      // Helpers send no append.
-      expect(antigravitySessionMeta(initialize)).toBeUndefined();
-      expect(antigravitySessionMeta(initialize, "<pull_request_linking/>")).toEqual(
-        advertisedAppend
-          ? { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } }
-          : undefined,
-      );
-      expect(antigravityClientInfo(version).name).toBe(ownName ? "t3-code" : "zed");
-    },
-  );
+    ["1.5.0", false],
+    ["v1.5.0", false],
+    ["agy_acp_server_1.5.0", false],
+    ["1.5.1", true],
+    ["agy_acp_server_1.5.12", true],
+    ["custom", true],
+  ] as const)("%s → %s", (version, serves) => {
+    expect(antigravityServesT3Code(version)).toBe(serves);
+  });
+});
+
+describe("Antigravity system prompt append", () => {
+  it.each([false, true])("advertised append %s", (advertisedAppend) => {
+    const initialize = {
+      protocolVersion: 1,
+      ...(advertisedAppend
+        ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
+        : {}),
+    };
+    // Helpers send no append.
+    expect(antigravitySessionMeta(initialize)).toBeUndefined();
+    expect(antigravitySessionMeta(initialize, "<pull_request_linking/>")).toEqual(
+      advertisedAppend
+        ? { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } }
+        : undefined,
+    );
+  });
 });
 
 describe("Antigravity Auto", () => {
@@ -427,6 +430,32 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
     }),
   );
 
+  it.effect("keeps a Shift-JIS CSV as a file path instead of failing the prompt", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const csv = {
+        ...textAttachment,
+        name: "sample.csv",
+        mimeType: "text/csv",
+      } satisfies ChatAttachment;
+      // "オーダー番号,ステータス\n1001,完了\n" encoded as CP932.
+      const upload = yield* fixture.write(
+        csv,
+        Buffer.from("8349815b835f815b94d48d862c83588365815b835e83580a313030312c8aae97b90a", "hex"),
+      );
+      const input = `How many rows does this CSV have? ${upload.filePath}`;
+
+      const prompt = yield* buildAntigravityPrompt({
+        input,
+        attachments: [csv],
+        resolveAttachmentPath: fixture.resolve,
+        promptCapabilities: { image: true, audio: true, embeddedContext: true },
+      });
+
+      expect(prompt).toEqual([{ type: "text", text: input }]);
+    }),
+  );
+
   it.effect.each([
     { name: "archive.zip", mimeType: "application/zip" },
     { name: "clip.mp4", mimeType: "video/mp4" },
@@ -683,51 +712,110 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
 
       expect(error).toMatchObject({
         _tag: "AcpRequestError",
-        code: -32602,
+        code: -32603,
         errorMessage: "Attachment 'example.tsx' changed while being read and is too large.",
       });
     }),
   );
 
   it.effect.each([
-    { bytes: new Uint8Array([0x80]), message: "is not a UTF-8 text file" },
-    { bytes: new Uint8Array([0xff, 0xfe, 0x61]), message: "is not a UTF-16LE text file" },
-    { bytes: new Uint8Array([0xfe, 0xff, 0x00, 0x00]), message: "contains binary data" },
-    { bytes: new Uint8Array([0x61, 0, 0x62]), message: "contains binary data" },
-  ])("rejects binary data disguised as code: $message", ({ bytes, message }) =>
+    { bytes: new Uint8Array([0x80]), name: "invalid UTF-8" },
+    { bytes: new Uint8Array([0xff, 0xfe, 0x61]), name: "invalid UTF-16LE" },
+    { bytes: new Uint8Array([0xfe, 0xff, 0x00, 0x00]), name: "UTF-16BE NUL" },
+    { bytes: new Uint8Array([0x61, 0, 0x62]), name: "NUL byte" },
+  ])("keeps undecodable code as a file path: $name", ({ bytes }) =>
     Effect.gen(function* () {
       const fixture = yield* makeAttachmentFixture();
       yield* fixture.write(textAttachment, bytes);
-      const error = yield* buildAntigravityPrompt({
-        input: undefined,
+      const prompt = yield* buildAntigravityPrompt({
+        input: "Read this file.",
         attachments: [textAttachment],
         resolveAttachmentPath: fixture.resolve,
         promptCapabilities: { image: true, audio: true, embeddedContext: true },
-      }).pipe(Effect.flip);
-
-      expect(error).toMatchObject({
-        _tag: "AcpRequestError",
-        code: -32602,
-        errorMessage: expect.stringContaining(message),
       });
+
+      expect(prompt).toEqual([{ type: "text", text: "Read this file." }]);
     }),
   );
 
-  it.effect("reports a missing upload instead of sending only the remaining text", () =>
-    Effect.gen(function* () {
-      const fixture = yield* makeAttachmentFixture();
-      const error = yield* buildAntigravityPrompt({
-        input: "Read this image.",
-        attachments: [imageAttachment],
-        resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { image: true, audio: true, embeddedContext: true },
-      }).pipe(Effect.flip);
+  // A missing upload is refused for good; another read failure may clear on retry.
+  it.effect.each([
+    { reason: undefined, code: -32602 },
+    { reason: "PermissionDenied", code: -32603 },
+  ] as const)(
+    "reports an unreadable upload instead of sending only the remaining text: $reason",
+    ({ reason, code }) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeAttachmentFixture();
+        const error = yield* buildAntigravityPrompt({
+          input: "Read this image.",
+          attachments: [imageAttachment],
+          resolveAttachmentPath: fixture.resolve,
+          promptCapabilities: { image: true, audio: true, embeddedContext: true },
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fixture.fs,
+            stat: (filePath) =>
+              reason === undefined
+                ? fixture.fs.stat(filePath)
+                : Effect.fail(
+                    PlatformError.systemError({
+                      _tag: reason,
+                      module: "FileSystem",
+                      method: "stat",
+                      pathOrDescriptor: filePath,
+                    }),
+                  ),
+          }),
+          Effect.flip,
+        );
 
-      expect(error).toMatchObject({
-        _tag: "AcpRequestError",
-        code: -32602,
-        errorMessage: "Could not read attachment 'screen.png'.",
-      });
+        expect(error).toMatchObject({
+          _tag: "AcpRequestError",
+          code,
+          errorMessage: "Could not read attachment 'screen.png'.",
+        });
+      }),
+  );
+});
+
+it.layer(NodeServices.layer)("readAntigravityProfileMcpServers", (it) => {
+  it.effect("names the profile's enabled servers so agy preloads them", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-mcp-" });
+      const read = readAntigravityProfileMcpServers(profile);
+      expect(yield* read).toEqual([]);
+
+      yield* fs.makeDirectory(path.join(profile, "config"));
+      yield* fs.writeFileString(path.join(profile, "config", "mcp_config.json"), "");
+      expect(yield* read).toEqual([]);
+
+      yield* fs.writeFileString(
+        path.join(profile, "config", "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            zebra: { command: "zebra-mcp", args: ["--fast"], env: { TOKEN: "${TOKEN}" } },
+            plain: { command: "plain-mcp" },
+            off: { command: "off-mcp", disabled: true },
+            remote: { url: "https://mcp.example.com/mcp", headers: { Authorization: "secret" } },
+            legacy: { serverUrl: "https://legacy.example.com/mcp" },
+            neither: { args: ["--orphan"] },
+          },
+        }),
+      );
+      expect(yield* read).toEqual([
+        {
+          name: "zebra",
+          command: "zebra-mcp",
+          args: ["--fast"],
+          env: [{ name: "TOKEN", value: "${TOKEN}" }],
+        },
+        { name: "plain", command: "plain-mcp", args: [], env: [] },
+        { type: "http", name: "remote", url: "https://mcp.example.com/mcp", headers: [] },
+        { type: "http", name: "legacy", url: "https://legacy.example.com/mcp", headers: [] },
+      ]);
     }),
   );
 });

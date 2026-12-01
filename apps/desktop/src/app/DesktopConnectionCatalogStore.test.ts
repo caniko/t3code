@@ -119,7 +119,11 @@ describe("DesktopConnectionCatalogStore", () => {
       Effect.gen(function* () {
         const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
         assert.isFalse(yield* store.set("{}"));
-        assert.deepStrictEqual(yield* store.get, Option.none());
+        const error = yield* store.get.pipe(Effect.flip);
+        assert.instanceOf(
+          error,
+          DesktopConnectionCatalogStore.DesktopConnectionCatalogStoreProtectionError,
+        );
       }),
       false,
     ),
@@ -239,6 +243,36 @@ describe("DesktopConnectionCatalogStore", () => {
         );
         assert.deepEqual(yield* store.get, migrated);
       }),
+    ),
+  );
+
+  it.effect("reports an unavailable keyring instead of a missing catalog", () =>
+    withStore(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+        const catalogPath = path.join(environment.stateDir, "connection-catalog.json");
+        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+        yield* fileSystem.writeFileString(
+          catalogPath,
+          JSON.stringify({
+            version: 1,
+            encryptedCatalog: Base64.encode(textEncoder.encode("encrypted:{}")),
+          }),
+        );
+
+        assert.deepEqual(yield* store.read, { _tag: "unavailable" });
+        const error = yield* store.get.pipe(Effect.flip);
+        assert.instanceOf(
+          error,
+          DesktopConnectionCatalogStore.DesktopConnectionCatalogStoreProtectionError,
+        );
+        assert.equal(error.operation, "check-encryption-availability");
+        assert.include(yield* fileSystem.readFileString(catalogPath), "encryptedCatalog");
+      }),
+      false,
     ),
   );
 

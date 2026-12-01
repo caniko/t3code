@@ -62,7 +62,7 @@ is available. T3 checks Google's CLI release channel while provider update check
 are enabled. Installing or reinstalling also checks that channel. Updates keep
 your profile and existing runtime available if the new release fails validation.
 
-T3 needs Antigravity 1.5 or newer and recommends 1.5.12 or newer. Sessions do not
+M3 Code needs Antigravity 1.5.1 or newer and recommends 1.5.12 or newer. Sessions do not
 start on an older runtime: update the managed runtime here, or update the executable
 a custom binary path or `PATH` points at. You may need to sign in again after
 updating from a runtime older than 1.5. Threads already running finish with their
@@ -104,7 +104,7 @@ wins in this order: `.gemini/skills`, `.agents/skills`, `.agent/skills`. See
 Skills for every project go in `~/.gemini/config/skills` or
 `~/.gemini/antigravity-cli/skills`. Antigravity does not read `~/.agents/skills`
 on its own; to share a folder like that one, list it in `~/.gemini/config/skills.json`
-(or a project's `.agents/skills.json`), and T3 Code shows the skills it declares,
+(or a project's `.agents/skills.json`), and M3 Code shows the skills it declares,
 honoring `inherits`, `include_only`, and `exclude`.
 
 Antigravity receives images and audio directly, and reads PDFs and text files as
@@ -168,5 +168,20 @@ sign in again, use provider settings on web or desktop, or **Settings > Provider
 If Google reports `SUBSCRIPTION_REQUIRED`, an account restriction, or a usage limit,
 follow the provider's message and any retry time. See [Google's account plans][plans]
 for eligibility.
+
+For a Fleetix pool proxy that supplies verified reset times, set
+`T3_ANTIGRAVITY_TRUSTED_POOL_PROXY_URL` in the server environment to the proxy's
+loopback HTTP origin, including its port. Set `CLOUD_CODE_URL` in Antigravity's
+launch environment to the same origin. A wrapper-only default, a command-line
+endpoint, or a proxy override cannot establish this route. M3 Code resumes only
+after a verified reset and only if the provider instance, executable, proxy origin,
+and model still match. If that continuation hits the pool limit again, you can
+choose **Resume at reset** for the latest failure, but it does not resume automatically.
+
+To check which accounts can serve a model, add an enabled CLIProxy usage source
+with a Fleetix management or usage key. Its scheme, host, and port must match
+the trusted URL. A trailing slash is fine, but `localhost` and `127.0.0.1`
+are different hosts. Without a matching source, M3 Code checks the trusted
+origin without a key. Fleetix rejects that request, so eligibility stays unknown.
 
 [plans]: https://antigravity.google/docs/plans

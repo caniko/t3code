@@ -195,6 +195,10 @@ export class NativeMonitorClient extends Context.Service<
       snapshot: HostPowerSnapshot,
     ) => Effect.Effect<void, NativeMonitorClientError>;
     readonly sampleNow: Effect.Effect<NativeMonitorSnapshot, NativeMonitorClientError>;
+    readonly processIdentities?: Effect.Effect<
+      ReadonlyArray<ResourceMonitorProcessTableEntry>,
+      NativeMonitorClientError
+    >;
     readonly processTable: Effect.Effect<
       ReadonlyArray<ResourceMonitorProcessTableEntry>,
       NativeMonitorClientError
@@ -361,6 +365,26 @@ function canCommandNativeMonitorSidecar(
   return hasHandle && (status === "healthy" || status === "degraded");
 }
 
+export function requestProcessTable<A, E>(
+  write: Effect.Effect<void, E>,
+  response: Deferred.Deferred<A, E>,
+  timeout: Duration.Duration,
+) {
+  return write.pipe(
+    Effect.andThen(Deferred.await(response)),
+    Effect.timeoutOrElse({
+      duration: timeout,
+      orElse: () =>
+        Effect.fail(
+          new NativeMonitorRequestTimedOut({
+            operation: "processTable",
+            timeoutMs: Duration.toMillis(timeout),
+          }),
+        ),
+    }),
+  );
+}
+
 /** @public */
 export const make = Effect.fn("resourceMonitor.nativeMonitorClient.make")(function* () {
   const binary = yield* ResourceMonitorBinary.ResourceMonitorBinary;
@@ -441,6 +465,8 @@ export const make = Effect.fn("resourceMonitor.nativeMonitorClient.make")(functi
               cause,
             }),
         ),
+        // One complete NDJSON frame per Writable.write. Interrupting a drain wait
+        // leaves the accepted buffer in Node's ordered queue (stdin has endOnDone: false).
         Effect.flatMap((encoded) =>
           Stream.run(Stream.encodeText(Stream.make(encoded)), handle.stdin),
         ),
@@ -970,7 +996,7 @@ export const make = Effect.fn("resourceMonitor.nativeMonitorClient.make")(functi
     );
   });
 
-  const processTable: NativeMonitorClient["Service"]["processTable"] = Effect.gen(function* () {
+  const processTable = Effect.fnUntraced(function* (identities: boolean) {
     const current = yield* Ref.get(state);
     if (!canCommandNativeMonitorSidecar(current.status, Option.isSome(current.handle))) {
       return yield* new NativeMonitorUnavailable({
@@ -978,6 +1004,12 @@ export const make = Effect.fn("resourceMonitor.nativeMonitorClient.make")(functi
       });
     }
 
+    if (identities && !Option.getOrUndefined(current.hello)?.capabilities.processIdentities) {
+      return yield* new NativeMonitorUnavailable({ reason: "process identities unavailable" });
+    }
+
+    // A busy monitor must leave time for the cleanup tracker's ps fallback.
+    const timeout = identities ? Duration.millis(250) : PROCESS_TABLE_REQUEST_TIMEOUT;
     const requestId = yield* random
       .uuidV4()
       .pipe(
@@ -994,28 +1026,13 @@ export const make = Effect.fn("resourceMonitor.nativeMonitorClient.make")(functi
       next.set(requestId, deferred);
       return next;
     });
-    return yield* writeCommand(Option.getOrThrow(current.handle), {
+    const write = writeCommand(Option.getOrThrow(current.handle), {
       version: RESOURCE_MONITOR_PROTOCOL_VERSION,
       type: "processTable",
+      ...(identities ? { identities } : {}),
       requestId,
-    }).pipe(
-      Effect.andThen(
-        Deferred.await(deferred).pipe(
-          Effect.timeoutOption(PROCESS_TABLE_REQUEST_TIMEOUT),
-          Effect.flatMap(
-            Option.match({
-              onNone: () =>
-                Effect.fail(
-                  new NativeMonitorRequestTimedOut({
-                    operation: "processTable",
-                    timeoutMs: Duration.toMillis(PROCESS_TABLE_REQUEST_TIMEOUT),
-                  }),
-                ),
-              onSome: Effect.succeed,
-            }),
-          ),
-        ),
-      ),
+    });
+    return yield* requestProcessTable(write, deferred, timeout).pipe(
       Effect.ensuring(
         Ref.update(pendingProcessTables, (pending) => {
           const next = new Map(pending);
@@ -1047,7 +1064,8 @@ export const make = Effect.fn("resourceMonitor.nativeMonitorClient.make")(functi
     setExternalProcesses,
     setHostPowerState,
     sampleNow,
-    processTable,
+    processTable: processTable(false),
+    processIdentities: processTable(true),
     retry: Ref.get(state).pipe(
       Effect.flatMap((current) =>
         !canRequestNativeMonitorRetry(current.status, Option.isSome(current.handle))

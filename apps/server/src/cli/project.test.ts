@@ -11,6 +11,7 @@ import {
   EventId,
   ProviderInstanceId,
   ThreadId,
+  type ApplicationProjectEvent,
   type OrchestrationV2AppThread,
   type ProjectId,
 } from "@t3tools/contracts";
@@ -22,7 +23,9 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
+import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
+import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
@@ -35,11 +38,13 @@ import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
+import { ProjectImportFailedError, ProjectImportInputError } from "./project.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -51,6 +56,51 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
 const runCli = (args: ReadonlyArray<string>) =>
   Command.runWith(cli, { version: "0.0.0" })(args).pipe(Effect.provide(layerCliRuntime));
+
+const runCliCaptured = (args: ReadonlyArray<string>, options?: { readonly stdin?: string }) =>
+  Effect.gen(function* () {
+    const result = yield* Effect.result(Command.runWith(cli, { version: "0.0.0" })(args));
+    const logs = yield* TestConsole.logLines;
+    return {
+      result,
+      logs: logs.filter((line): line is string => typeof line === "string"),
+    };
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        layerCliRuntime,
+        TestConsole.layer,
+        options?.stdin === undefined
+          ? Layer.empty
+          : Stdio.layerTest({
+              stdin: Stream.make(new TextEncoder().encode(options.stdin)),
+            }),
+      ),
+    ),
+  );
+
+const makeProjectImportFile = (directory: string, records: unknown) => {
+  const file = NodePath.join(directory, "projects.json");
+  NodeFS.writeFileSync(file, JSON.stringify(records));
+  return file;
+};
+
+const readProjectImportSummary = (logs: ReadonlyArray<string>) => {
+  const line = logs.findLast((entry) => entry.startsWith("{"));
+  assert.isDefined(line);
+  return JSON.parse(line!) as {
+    created: number;
+    existing: number;
+    moved: number;
+    skipped: number;
+    failed: number;
+    results: ReadonlyArray<{
+      workspaceRoot: string;
+      status: "created" | "existing" | "moved" | "skipped" | "failed";
+      error?: string;
+    }>;
+  };
+};
 
 const makeConfig = (baseDir: string) =>
   Effect.gen(function* () {
@@ -103,6 +153,27 @@ const withProjectService = <A, E>(
 
 const readProjects = (baseDir: string) =>
   withProjectService(baseDir, (projects) => projects.snapshot);
+
+const readProjectEvents = (baseDir: string) =>
+  Effect.gen(function* () {
+    const config = yield* makeConfig(baseDir);
+    const layer = OrchestrationEventStore.layer.pipe(
+      Layer.provideMerge(SqlitePersistence.layerConfig),
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.provide(ServerConfig.layer(config)),
+      Layer.provide(Layer.succeed(References.MinimumLogLevel, config.logLevel)),
+    );
+    const events = yield* Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const latest = yield* store.latestApplicationSequence;
+      return yield* store
+        .readApplicationEvents({ afterSequence: 0, throughSequence: latest })
+        .pipe(Stream.runCollect);
+    }).pipe(Effect.provide(layer));
+    return Array.from(events).filter(
+      (event): event is ApplicationProjectEvent => "aggregateKind" in event,
+    );
+  });
 
 it.effect(
   "adds, renames, and removes projects, and tracks folders on add, through the V2 project CLI domain",
@@ -161,6 +232,307 @@ it.effect(
         { path: padded, name: "🚀" },
       ]);
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("imports a project batch, reruns idempotently, and preserves existing project rows", () =>
+  Effect.gen(function* () {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"));
+    const workspaceA = NodeFS.mkdtempSync(
+      NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-a-"),
+    );
+    const workspaceB = NodeFS.mkdtempSync(
+      NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-b-"),
+    );
+    const file = makeProjectImportFile(baseDir, [
+      { title: "Alpha", workspaceRoot: workspaceA },
+      { title: "Beta", workspaceRoot: workspaceB },
+      { title: "Duplicate Alpha", workspaceRoot: workspaceA },
+    ]);
+
+    const first = yield* runCliCaptured([
+      "project",
+      "import",
+      "--file",
+      file,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.equal(first.result._tag, "Success");
+    assert.lengthOf(first.logs, 1);
+    const firstSummary = readProjectImportSummary(first.logs);
+    assert.deepEqual(
+      {
+        created: firstSummary.created,
+        existing: firstSummary.existing,
+        skipped: firstSummary.skipped,
+        failed: firstSummary.failed,
+      },
+      { created: 2, existing: 1, skipped: 0, failed: 0 },
+    );
+    assert.deepEqual(
+      firstSummary.results.map((result) => result.status),
+      ["created", "created", "existing"],
+    );
+
+    const before = (yield* readProjects(baseDir)).projects
+      .map(({ id, title, workspaceRoot }) => ({ id, title, workspaceRoot }))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    assert.lengthOf(before, 2);
+
+    const rerunFile = makeProjectImportFile(baseDir, [
+      { title: "Renamed Alpha", workspaceRoot: workspaceA },
+      { title: "Renamed Beta", workspaceRoot: workspaceB },
+    ]);
+    const second = yield* runCliCaptured([
+      "project",
+      "import",
+      "--file",
+      rerunFile,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.equal(second.result._tag, "Success");
+    assert.deepEqual(
+      {
+        created: readProjectImportSummary(second.logs).created,
+        existing: readProjectImportSummary(second.logs).existing,
+      },
+      { created: 0, existing: 2 },
+    );
+    const after = (yield* readProjects(baseDir)).projects
+      .map(({ id, title, workspaceRoot }) => ({ id, title, workspaceRoot }))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    assert.deepEqual(after, before);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("re-imports a workspace after its project was removed", () =>
+  Effect.gen(function* () {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"));
+    const workspaceRoot = NodeFS.mkdtempSync(
+      NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"),
+    );
+    yield* runCli(["project", "add", workspaceRoot, "--title", "Original", "--base-dir", baseDir]);
+    const original = (yield* readProjects(baseDir)).projects[0];
+    assert.isDefined(original);
+    yield* runCli(["project", "remove", original!.id, "--base-dir", baseDir]);
+
+    const file = makeProjectImportFile(baseDir, [{ title: "Reimported", workspaceRoot }]);
+    const { result, logs } = yield* runCliCaptured([
+      "project",
+      "import",
+      "--file",
+      file,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.equal(result._tag, "Success");
+    assert.equal(readProjectImportSummary(logs).created, 1);
+    const reimported = (yield* readProjects(baseDir)).projects[0];
+    assert.notEqual(reimported!.id, original!.id);
+    assert.equal(reimported!.title, "Reimported");
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("rebinds a project whose workspace root moved behind a symlink", () =>
+  Effect.gen(function* () {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-project-moved-"));
+    const owned = NodePath.join(root, "owned");
+    const canonicalRoot = NodePath.join(owned, "demo");
+    NodeFS.mkdirSync(canonicalRoot, { recursive: true });
+    const legacyParent = NodePath.join(root, "repos", "owned");
+    NodeFS.mkdirSync(NodePath.dirname(legacyParent), { recursive: true });
+    NodeFS.symlinkSync(owned, legacyParent);
+    const legacyRoot = NodePath.join(legacyParent, "demo");
+    const baseDir = NodePath.join(root, "state");
+
+    yield* runCli(["project", "add", legacyRoot, "--title", "Demo", "--base-dir", baseDir]);
+    const original = (yield* readProjects(baseDir)).projects[0];
+    assert.isDefined(original);
+    assert.equal(original?.workspaceRoot, legacyRoot);
+
+    const file = makeProjectImportFile(root, [{ title: "Demo", workspaceRoot: canonicalRoot }]);
+    const first = yield* runCliCaptured([
+      "project",
+      "import",
+      "--file",
+      file,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.equal(first.result._tag, "Success");
+    const firstSummary = readProjectImportSummary(first.logs);
+    assert.deepEqual(
+      {
+        created: firstSummary.created,
+        existing: firstSummary.existing,
+        moved: firstSummary.moved,
+        skipped: firstSummary.skipped,
+        failed: firstSummary.failed,
+      },
+      { created: 0, existing: 0, moved: 1, skipped: 0, failed: 0 },
+    );
+    assert.deepEqual(
+      firstSummary.results.map((result) => result.status),
+      ["moved"],
+    );
+
+    const afterMove = (yield* readProjects(baseDir)).projects;
+    assert.lengthOf(afterMove, 1);
+    assert.equal(afterMove[0]?.id, original?.id);
+    assert.equal(afterMove[0]?.workspaceRoot, canonicalRoot);
+    assert.equal(afterMove[0]?.title, "Demo");
+
+    const projectEvents = yield* readProjectEvents(baseDir);
+    assert.lengthOf(
+      projectEvents.filter((event) => event.type === "project.created"),
+      1,
+    );
+    const updates = projectEvents.filter((event) => event.type === "project.meta-updated");
+    assert.lengthOf(updates, 1);
+    assert.equal(updates[0]?.aggregateId, original?.id);
+    assert.equal(updates[0]?.payload.workspaceRoot, canonicalRoot);
+
+    const second = yield* runCliCaptured([
+      "project",
+      "import",
+      "--file",
+      file,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.equal(second.result._tag, "Success");
+    const secondSummary = readProjectImportSummary(second.logs);
+    assert.deepEqual(
+      {
+        created: secondSummary.created,
+        existing: secondSummary.existing,
+        moved: secondSummary.moved,
+      },
+      { created: 0, existing: 1, moved: 0 },
+    );
+    assert.lengthOf((yield* readProjects(baseDir)).projects, 1);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("skips missing and non-directory workspace roots without creating them", () =>
+  Effect.gen(function* () {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"));
+    const missing = NodePath.join(baseDir, "missing");
+    const regularFile = NodePath.join(baseDir, "regular-file");
+    NodeFS.writeFileSync(regularFile, "not a directory");
+    const file = makeProjectImportFile(baseDir, [
+      { title: "Missing", workspaceRoot: missing },
+      { title: "File", workspaceRoot: regularFile },
+    ]);
+    const { result, logs } = yield* runCliCaptured([
+      "project",
+      "import",
+      "--file",
+      file,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.equal(result._tag, "Success");
+    const summary = readProjectImportSummary(logs);
+    assert.deepEqual(
+      { created: summary.created, skipped: summary.skipped, failed: summary.failed },
+      { created: 0, skipped: 2, failed: 0 },
+    );
+    assert.isFalse(NodeFS.existsSync(missing));
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("reads the import list from stdin when --file is -", () =>
+  Effect.gen(function* () {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"));
+    const workspaceRoot = NodeFS.mkdtempSync(
+      NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"),
+    );
+    const { result, logs } = yield* runCliCaptured(
+      ["project", "import", "--file", "-", "--base-dir", baseDir],
+      { stdin: JSON.stringify([{ title: "Stdin", workspaceRoot }]) },
+    );
+    assert.equal(result._tag, "Success");
+    assert.equal(readProjectImportSummary(logs).created, 1);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("validates the whole import list before creating anything", () =>
+  Effect.gen(function* () {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"));
+    const workspaceRoot = NodeFS.mkdtempSync(
+      NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"),
+    );
+    const invalidRecord = makeProjectImportFile(baseDir, [
+      { title: "Valid", workspaceRoot },
+      { title: "", workspaceRoot },
+    ]);
+    const invalid = yield* runCliCaptured([
+      "project",
+      "import",
+      "--file",
+      invalidRecord,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.equal(invalid.result._tag, "Failure");
+    assert.instanceOf(
+      invalid.result._tag === "Failure" ? invalid.result.failure : undefined,
+      ProjectImportInputError,
+    );
+    const invalidJsonFile = NodePath.join(baseDir, "invalid.json");
+    NodeFS.writeFileSync(invalidJsonFile, "{");
+    const malformed = yield* runCliCaptured([
+      "project",
+      "import",
+      "--file",
+      invalidJsonFile,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.instanceOf(
+      malformed.result._tag === "Failure" ? malformed.result.failure : undefined,
+      ProjectImportInputError,
+    );
+    assert.deepEqual((yield* readProjects(baseDir)).projects, []);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("keeps successful records when a later record fails", () =>
+  Effect.gen(function* () {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"));
+    const workspaceRoot = NodeFS.mkdtempSync(
+      NodePath.join(NodeOS.tmpdir(), "t3-v2-project-import-"),
+    );
+    const loopingPath = NodePath.join(baseDir, "looping-link");
+    NodeFS.symlinkSync(loopingPath, loopingPath);
+    const file = makeProjectImportFile(baseDir, [
+      { title: "Good", workspaceRoot },
+      { title: "Bad", workspaceRoot: loopingPath },
+    ]);
+    const { result, logs } = yield* runCliCaptured([
+      "project",
+      "import",
+      "--file",
+      file,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.equal(result._tag, "Failure");
+    assert.instanceOf(
+      result._tag === "Failure" ? result.failure : undefined,
+      ProjectImportFailedError,
+    );
+    assert.lengthOf(logs, 1);
+    assert.deepEqual(
+      {
+        created: readProjectImportSummary(logs).created,
+        failed: readProjectImportSummary(logs).failed,
+      },
+      { created: 1, failed: 1 },
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect.each(["snapshot", "mutation"] as const)(

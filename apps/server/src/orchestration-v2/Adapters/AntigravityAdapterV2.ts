@@ -4,7 +4,9 @@ import {
   ProviderInstanceId,
   type OrchestrationV2ProviderCapabilities,
   type ProviderSetupError,
+  type ServerProviderSkill,
 } from "@t3tools/contracts";
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -13,6 +15,7 @@ import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -27,6 +30,7 @@ import {
   antigravitySteersWithPrompt,
   applyAntigravityAcpModelSelection,
   buildAntigravityPrompt,
+  readAntigravityProfileMcpServers,
   type AntigravityAcpRuntimeInput,
 } from "../../provider/acp/AntigravityAcpSupport.ts";
 import {
@@ -35,15 +39,20 @@ import {
   describeAntigravitySubagentLaunches,
   readAntigravityChildrenAtWork,
   readAntigravityPendingReply,
+  readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
+  antigravitySwarmAddChildSessionId,
+  antigravitySwarmAddModel,
   antigravityToolOutlivesPrompt,
   antigravityCommandOutlivesPrompt,
   antigravitySubagentOutput,
   classifyAntigravitySubagentToolCall,
+  extractAntigravityCommand,
+  extractAntigravityElicitationForm,
   extractAntigravityUserInputQuestion,
   makeAntigravityReadRepair,
   makeAntigravityUpdateStepsPlans,
@@ -59,6 +68,8 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
+const MAX_SKILL_BODY_BYTES = 64 * 1024;
+const MAX_INLINE_SKILL_BYTES = 256 * 1024;
 
 const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
@@ -70,6 +81,7 @@ const AntigravityProviderCapabilitiesV2 = {
   tools: {
     ...AcpProviderCapabilitiesV2.tools,
     supportsMcpTools: true,
+    supportsBackgroundWait: true,
   },
   subagents: {
     ...AcpProviderCapabilitiesV2.subagents,
@@ -99,12 +111,14 @@ export interface AntigravityAdapterV2Options {
   readonly onSessionStarted?: (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     cwd: string,
+    session?: { readonly resumed: boolean },
   ) => Effect.Effect<void>;
   readonly onSessionEvent?: AcpAdapterV2Flavor["onSessionEvent"];
   readonly nativeLogging?: Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"];
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  readonly discoverSkills?: (cwd: string) => Effect.Effect<ReadonlyArray<ServerProviderSkill>>;
 }
 
 /**
@@ -130,9 +144,9 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractS
       toolCall.title ??
       ANTIGRAVITY_SUBAGENT_BATCH_TITLE,
     title: launch?.title ?? ANTIGRAVITY_SUBAGENT_BATCH_TITLE,
-    model: null,
+    model: antigravitySwarmAddModel(toolCall),
     status,
-    childSessionId: null,
+    childSessionId: antigravitySwarmAddChildSessionId(toolCall),
     result: status === "failed" ? (antigravitySubagentOutput(toolCall) ?? null) : null,
   };
 };
@@ -144,6 +158,13 @@ interface AntigravityFlavorServices {
   readonly host: ProviderHost.ProviderHost["Service"];
 }
 
+const fleetixPoolQuotaRoute: NonNullable<AcpAdapterV2Flavor["fleetixPoolQuotaRoute"]> = (
+  runtime,
+) =>
+  "fleetixPoolQuotaRoute" in runtime && typeof runtime.fleetixPoolQuotaRoute === "string"
+    ? runtime.fleetixPoolQuotaRoute
+    : undefined;
+
 export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
@@ -153,11 +174,27 @@ export function makeAntigravityAcpAdapterFlavor(
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
+      const sessionServerNames = new Set(input.mcpServers.map((server) => server.name));
+      const profileServers = (
+        profileDirectory === undefined
+          ? []
+          : yield* readAntigravityProfileMcpServers(profileDirectory).pipe(
+              Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+              Effect.provideService(Path.Path, options.path),
+            )
+      ).filter((server) => !sessionServerNames.has(server.name));
+      const withProfileServers = (
+        activation: AcpSessionRuntime.AcpSessionActivationOptions | undefined,
+      ) =>
+        activation?.mcpServers === undefined
+          ? activation
+          : { ...activation, mcpServers: [...activation.mcpServers, ...profileServers] };
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
             ...input,
+            mcpServers: [...input.mcpServers, ...profileServers],
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
           }),
@@ -192,6 +229,12 @@ export function makeAntigravityAcpAdapterFlavor(
               }),
             ),
           ),
+        loadSession: (sessionId, activation) =>
+          runtime.loadSession(sessionId, withProfileServers(activation)),
+        resumeSession: (sessionId, activation) =>
+          runtime.resumeSession(sessionId, withProfileServers(activation)),
+        forkSession: (sessionId, activation, meta) =>
+          runtime.forkSession(sessionId, withProfileServers(activation), meta),
         prompt: (payload, promptOptions) =>
           Effect.sync(reads.reset).pipe(Effect.andThen(runtime.prompt(payload, promptOptions))),
         handleSessionUpdate: (handler) => {
@@ -202,13 +245,16 @@ export function makeAntigravityAcpAdapterFlavor(
           });
         },
         start: () =>
-          runtime
-            .start()
-            .pipe(
-              Effect.tap(
-                (started) => options.onSessionStarted?.(started, input.cwd) ?? Effect.void,
-              ),
+          runtime.start().pipe(
+            Effect.tap(
+              (started) =>
+                options.onSessionStarted?.(started, input.cwd, {
+                  resumed:
+                    input.resumeSessionId !== undefined &&
+                    started.sessionId === input.resumeSessionId,
+                }) ?? Effect.void,
             ),
+          ),
       } satisfies typeof runtime;
     },
     Effect.provideService(SecureRandom.SecureRandom, options.random),
@@ -228,6 +274,48 @@ export function makeAntigravityAcpAdapterFlavor(
     mcpOverHttp: true,
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
     makeRuntime,
+    rewriteUserText: Effect.fn("AntigravityAdapterV2.rewriteUserText")(function* (text, turnInput) {
+      const cwd = turnInput.runtimePolicy.cwd;
+      if (!cwd || options.discoverSkills === undefined) return text;
+      // Handoff history can mention skills that were invoked on earlier turns.
+      const ownText = text.slice(turnInput.inlineContextLength ?? 0);
+      const names = new Set(
+        Array.from(ownText.matchAll(SKILL_MENTION_PATTERN), (match) => match[2]),
+      );
+      if (names.size === 0) return text;
+
+      const fromUser = turnInput.message.createdBy === "user";
+      const skills = new Map(
+        (yield* options.discoverSkills(cwd)).map((skill) => [skill.name, skill]),
+      );
+      const blocks: string[] = [];
+      let remaining = MAX_INLINE_SKILL_BYTES;
+      for (const name of names) {
+        const skill = name === undefined ? undefined : skills.get(name);
+        if (!skill?.enabled || (skill.userInvocationOnly && !fromUser)) continue;
+        const limit = Math.min(MAX_SKILL_BODY_BYTES, remaining);
+        if (limit === 0) break;
+        const bytes = yield* options.fileSystem.stat(skill.path).pipe(
+          Effect.flatMap((info) =>
+            info.type === "File" && info.size <= BigInt(limit)
+              ? options.fileSystem.stream(skill.path, { bytesToRead: limit + 1 }).pipe(
+                  Stream.runCollect,
+                  Effect.map((chunks) => Buffer.concat(chunks)),
+                )
+              : Effect.undefined,
+          ),
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (bytes === undefined || bytes.length > limit) continue;
+        const body = bytes.toString("utf8").trim();
+        if (!body) continue;
+        blocks.push(`<skill name="${skill.name}" path="${skill.path}">\n${body}\n</skill>`);
+        remaining -= bytes.length;
+      }
+      if (blocks.length === 0) return text;
+      const invoker = fromUser ? "user" : "agent";
+      return `${text}\n\nThe ${invoker} invoked these skills. Follow their instructions:\n\n${blocks.join("\n\n")}`;
+    }),
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
         input: text,
@@ -240,6 +328,7 @@ export function makeAntigravityAcpAdapterFlavor(
         Effect.provideService(Path.Path, options.path),
       ),
     // Loading history replays tool calls; resume avoids replay.
+    preferResumeSession: true,
     subagentsIdleOnTurnCompletion: true,
     // A finished background command or timer wakes the agent with no prompt open: it streams a
     // reply and asks for permissions, and no prompt response ever ends that reply.
@@ -294,12 +383,15 @@ export function makeAntigravityAcpAdapterFlavor(
         respond: (answers) => makeAntigravityUserInputResponse(request, answers),
       };
     },
+    extractElicitationForm: extractAntigravityElicitationForm,
     normalizeToolCall: normalizeAntigravityToolCall,
+    approvalPrompt: extractAntigravityCommand,
     extractSubagentUpdate: extractAntigravitySubagentUpdate,
     supportsImagePrompts: true,
     compactViaAdvertisedCommand: true,
     requiresSignIn: isAntigravitySignInRequiredError,
     checksVersionAtHandshake: true,
+    fleetixPoolQuotaRoute,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
     reportsPerTurnPromptUsage: true,
@@ -307,13 +399,36 @@ export function makeAntigravityAcpAdapterFlavor(
     ...(profileDirectory === undefined
       ? {}
       : {
-          watchPromptOutcome: (sessionId: string) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId),
+          watchPromptOutcome: (sessionId, runtime) => {
+            const route = fleetixPoolQuotaRoute(runtime);
+            return watchAntigravityPromptOutcome(
+              profileDirectory,
+              sessionId,
+              route === undefined ? undefined : { fleetixPoolQuotaRoute: route },
+            );
+          },
           subagentsOutlivingPrompt: ({ sessionId, nativeTaskIds }) =>
             readAntigravityChildrenAtWork({
               profileDirectory,
               rootSessionId: sessionId,
               toolCallIds: nativeTaskIds,
+            }),
+          readSubagentTranscript: ({
+            sessionId,
+            nativeTaskId,
+            childSessionId,
+            launch,
+            siblings,
+            finalize,
+          }) =>
+            readAntigravitySubagentTranscript({
+              profileDirectory,
+              rootSessionId: sessionId,
+              nativeTaskId,
+              childSessionId,
+              launch,
+              siblings,
+              finalize,
             }),
           hasPendingReply: (sessionId: string) =>
             readAntigravityPendingReply({

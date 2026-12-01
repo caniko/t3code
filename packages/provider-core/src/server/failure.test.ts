@@ -144,6 +144,23 @@ it("preserves actionable T3 errors wrapped by turn startup", () => {
   );
 });
 
+it("reports a closed provider runtime as retryable without exposing transport output", () => {
+  const cause = {
+    _tag: "AcpTransportError",
+    detail: "private transport output",
+    cause: { _tag: "ProviderSessionRuntimeClosedError", message: "private upstream message" },
+  };
+  const failure = makeProviderFailure({ cause: Cause.fail(cause) });
+  assert.equal(failure.class, "transport_error");
+  assert.equal(failure.retryable, true);
+  assert.include(failure.message, "Retry the turn");
+  assert.notInclude(failure.message, "private");
+  assert.equal(
+    makeProviderFailure({ cause: { ...cause, cause: undefined } }).message,
+    "Provider turn failed.",
+  );
+});
+
 it("names how the provider process exited and the stage it failed in, without its output", () => {
   for (const [exit, status] of [
     [{ signal: "SIGILL" }, " after signal SIGILL"],
@@ -219,6 +236,12 @@ it("keeps unrecognized reasons and provider text out of category messages", () =
       _tag: "CodexAppServerRequestError",
       method: "turn/start",
       message: "goal objective must be at most 4000 characters",
+    },
+    { _tag: "CommandExecutionError", command: "goal", message: "private-goal-output" },
+    {
+      _tag: "CommandExecutionError",
+      command: "review",
+      message: "A goal objective is limited to 4000 characters (got 4001).",
     },
   ]) {
     assert.equal(
@@ -337,6 +360,28 @@ it("does not serialize arbitrary provider causes", () => {
     code: null,
     retryable: null,
   });
+});
+
+it("keeps only trusted Google account verification URLs on provider failures", () => {
+  const validUrls = [
+    "https://accounts.google.com/v3/signin/continue?plt=fixture&flowName=GlifWebSignIn",
+    "https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=fixture",
+  ];
+  for (const url of validUrls) {
+    assert.equal(makeProviderFailure({ verificationUrl: url }).verificationUrl, url);
+  }
+  for (const invalid of [
+    undefined,
+    "",
+    "http://accounts.google.com/v3/signin/continue?plt=fixture",
+    "https://accounts.google.com/v3/signin/continue?",
+    "https://accounts.google.com/logout?continue=https://example.invalid",
+    "https://accounts.google.com.example.invalid/v3/signin/continue?plt=fixture",
+    "https://accounts.google.com/v3/signin/continue?plt=fixture#frag",
+    "https://accounts.google.com/v3/signin/continue?plt=fixture\u0007",
+  ]) {
+    assert.isUndefined(makeProviderFailure({ verificationUrl: invalid }).verificationUrl);
+  }
 });
 
 it.effect("keys terminal failure items by provider turn across retries and fallback paths", () =>

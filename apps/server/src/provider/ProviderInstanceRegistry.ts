@@ -36,6 +36,7 @@ export class ProviderInstanceRegistry extends Context.Service<
   {
     readonly getInstance: (
       instanceId: ProviderInstanceId,
+      expectedConfig?: ProviderInstanceConfig,
     ) => Effect.Effect<ProviderInstance | undefined>;
     readonly listInstances: Effect.Effect<ReadonlyArray<ProviderInstance>>;
     readonly listUnavailable: Effect.Effect<ReadonlyArray<ServerProvider>>;
@@ -105,14 +106,19 @@ const runtimeEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boo
 
 // Drivers stamp the presentation they were created with into every snapshot, so a renamed
 // instance kept live restamps what it reports.
-const withLivePresentation = (instance: ProviderInstance, created: ProviderInstanceConfig) => {
+const withLivePresentation = (
+  instance: ProviderInstance,
+  created: ProviderInstanceConfig,
+  defaultSnapshotDisplayName: string | undefined,
+) => {
   let current = created;
   const restamp = <S extends ServerProvider>(snapshot: S): S => {
     const next: { -readonly [K in keyof S]: S[K] } = { ...snapshot };
     for (const key of ["displayName", "accentColor"] as const) {
       const value = current[key];
       if (value === created[key]) continue;
-      if (value) next[key] = value;
+      const stamped = value || (key === "displayName" ? defaultSnapshotDisplayName : undefined);
+      if (stamped) next[key] = stamped;
       else delete next[key];
     }
     return next;
@@ -430,6 +436,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   const { instance, setPresentation } = withLivePresentation(
     withDeclaredInference(createResult.success, entry),
     entry,
+    driver.metadata.snapshotOmitsDisplayName ? undefined : driver.metadata.displayName,
   );
   return {
     kind: "live" as const,
@@ -768,7 +775,16 @@ export const makeProviderInstanceRegistry = Effect.fn(
   }
 
   const registry: ProviderInstanceRegistry["Service"] = {
-    getInstance: (id) => Ref.get(entries).pipe(Effect.map((map) => map.get(id)?.instance)),
+    getInstance: (id, expectedConfig) =>
+      Ref.get(entries).pipe(
+        Effect.map((map) => {
+          const live = map.get(id);
+          return live !== undefined &&
+            (expectedConfig === undefined || entryEqual(live.entry, expectedConfig))
+            ? live.instance
+            : undefined;
+        }),
+      ),
     listInstances: Ref.get(entries).pipe(
       Effect.map(
         (map) =>

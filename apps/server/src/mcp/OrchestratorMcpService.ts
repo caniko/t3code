@@ -66,6 +66,7 @@ import {
   latestProviderTurnForAttempt,
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
+  SecretRequestError,
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -131,6 +132,7 @@ import {
 } from "./McpInvocationContext.ts";
 import {
   interactionModeRank,
+  refuseAgentModePick,
   resolveInteractionMode,
   resolveRuntimeMode,
   runtimeModeRank,
@@ -1707,6 +1709,8 @@ const make = Effect.gen(function* () {
     readonly providers: ReadonlyArray<ServerProvider>;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
+    /** A retry replays its accepted command; refusing it here would lose that replay. */
+    readonly skipAgentModeRefusal?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
@@ -1802,6 +1806,17 @@ const make = Effect.gen(function* () {
     const advertised = advertisedModel(provider, model);
     const descriptors = advertised?.capabilities?.optionDescriptors;
     const requestedOptions = yield* validateModelOptions(provider, model, input.target?.options);
+    if (input.skipAgentModeRefusal !== true) {
+      yield* refuseAgentModePick({
+        callerRuntimeMode: input.parent.thread.runtimeMode,
+        picked: requestedOptions,
+        descriptors: descriptors ?? [],
+        held:
+          instanceId === input.parent.thread.modelSelection.instanceId
+            ? input.parent.thread.modelSelection.options
+            : undefined,
+      });
+    }
 
     const inheritsOptions =
       instanceId === inheritedSelection.instanceId &&
@@ -2645,14 +2660,37 @@ const make = Effect.gen(function* () {
       }
       if (
         input.fields !== undefined &&
-        (input.value !== undefined || input.delivery === "secretRef")
+        (input.value !== undefined || (input.delivery !== undefined && input.delivery !== "file"))
       ) {
         return yield* failure(
           "invalid_request",
-          '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
+          '`fields` values are saved as files. Leave out `value` and use `delivery: "file"` or omit it.',
         );
       }
       const delivery = input.fields === undefined ? input.delivery : "file";
+      if ((input.delivery === "agenix") !== (input.agenix !== undefined)) {
+        return yield* failure(
+          "invalid_request",
+          '`delivery: "agenix"` and `agenix` go together: pass both or neither.',
+        );
+      }
+      if (input.delivery === "agenix") {
+        if (input.value !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "A pasted `value` is already in the transcript. Ask the user to enter it on an agenix card instead.",
+          );
+        }
+        const settings = yield* serverSettings.getSettings.pipe(
+          Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+        );
+        if (settings.agenixSecretCommand.length === 0) {
+          return yield* failure(
+            "invalid_request",
+            new SecretRequestError({ reason: "agenix_not_configured" }).message,
+          );
+        }
+      }
       // A secret the user already pasted needs no card: it goes straight to a file.
       if (input.value !== undefined) {
         if (input.delivery === "secretRef") {
@@ -2695,8 +2733,9 @@ const make = Effect.gen(function* () {
             reason: input.reason,
             ...(input.url === undefined ? {} : { url: input.url }),
             ...(input.placeholder === undefined ? {} : { placeholder: input.placeholder }),
-            ...(delivery === "file" ? { delivery: "file" as const } : {}),
+            ...(delivery === "file" || delivery === "agenix" ? { delivery } : {}),
             ...(input.fields === undefined ? {} : { fields: input.fields }),
+            ...(input.agenix === undefined ? {} : { agenix: input.agenix }),
             secretStatus,
           })
           .pipe(
@@ -2786,6 +2825,22 @@ const make = Effect.gen(function* () {
             );
       yield* Effect.annotateCurrentSpan({ "secret_request.status": status });
       if (status !== "saved") return { status, note: SECRET_REQUEST_UNSAVED_NOTE[status] };
+      if (delivery === "agenix") {
+        const records = yield* threadManagement
+          .getThreadRecords(threadId, ["turnItems"], {
+            turnItemTypes: ["secret_request"],
+            messageRoles: [],
+          })
+          .pipe(Effect.orElseSucceed(() => undefined));
+        const item = records?.turnItems.find((candidate) => candidate.id === turnItemId);
+        if (item?.type !== "secret_request" || item.agenixResult === undefined) {
+          return yield* failure(
+            "orchestration_error",
+            "The user stored the secret, but its result could not be read. Do not ask again; ask the user to check agenix.",
+          );
+        }
+        return { status, agenix: item.agenixResult };
+      }
       if (delivery === "file") {
         const saved = yield* secretRequests
           .saveToFile({ threadId, turnItemId })
@@ -2959,6 +3014,7 @@ const make = Effect.gen(function* () {
         providers,
         cwd: yield* parentWorkspaceCwd(parent),
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+        skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
@@ -3004,7 +3060,22 @@ const make = Effect.gen(function* () {
               ),
             );
         }
-        workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
+        // Other repositories in the project can only match a branch name, so name the
+        // parent's branch when it still points at the parent's commit.
+        const branch = parent.thread.branch;
+        const branchAtBase =
+          branch !== null &&
+          (yield* gitDriver
+            .resolveCommit({ cwd: project.workspaceRoot, revision: `refs/heads/${branch}` })
+            .pipe(
+              Effect.map((resolved) => resolved.commitSha === base.commitSha),
+              Effect.orElseSucceed(() => false),
+            ));
+        workspaceStrategy = {
+          type: "worktree",
+          baseRef: branchAtBase ? branch : base.commitSha,
+          startFromOrigin: false,
+        };
       }
       const parentNodeId = parentRun.rootNodeId;
       // The command commits the child's preparing run, which only this call
@@ -3346,6 +3417,7 @@ const make = Effect.gen(function* () {
                 providers,
                 cwd,
                 skipProjectEnablementFilter: isRetryOfAcceptedCreation,
+                skipAgentModeRefusal: isRetryOfAcceptedCreation,
               });
               const runtimeMode = yield* resolveRuntimeMode(
                 parent.thread.runtimeMode,

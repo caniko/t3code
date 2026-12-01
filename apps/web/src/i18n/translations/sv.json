@@ -1276,7 +1276,6 @@
   "c13753167634f7aa": "Läste fil",
   "5ce648cd03020fd9": "Läste {path} +{count} till",
   "5d6c2898401c94e6": "Läste {path}",
-  "612170d804b03320": "{count, plural, one {{count} felaktig eller inkonsekvent användningspost hoppades över; användningen kan vara ofullständig.} other {{count} felaktiga eller inkonsekventa användningsposter hoppades över; användningen kan vara ofullständig.}}",
   "ee448ceb6820ce2f": "{environment} kör en äldre serverversion och räknas inte med i totalerna.",
   "732708950237004e": "Den här klienten är äldre än servern på {environment}; dess användning räknas inte med i totalerna.",
   "9758c2ede06aa19b": "{hour} i dag",
@@ -1837,7 +1836,6 @@
   "67f5b13c3c7bcd40": "Dela med gäst",
   "82da5b8b340217ac": "Starta om agentsessionen",
   "963d099509eabcd6": "Agentsessionen startas om",
-  "1d384d4fe7888a09": "Ditt nästa meddelande startar en ny session.",
   "e4b61c891fed297e": "Gå till fil",
   "2e353baebd669317": "Clone repository",
   "594bcbef04093f72": "Öppna WSL-mapp",
@@ -3556,7 +3554,6 @@
   "12170596ff889d5b": "Bifoga igen",
   "748efc40dc99b309": "Ta bort för att skicka",
   "fd3d4318e7b094fa": "Utkast",
-  "9c421cab815b9905": "{count, plural, one {Visa {count} bildbilaga till} other {Visa {count} bildbilagor till}}",
   "ae136257600738d3": "Bifoga filer",
   "3e04fb123bbf31b4": "Utkastets bilaga kunde inte sparas lokalt och kan gå förlorad vid navigering.",
   "81709882b9996586": "Bifoga filer",
@@ -4837,8 +4834,6 @@
   "3f5c37167aa5034f": "Webbläsarens lagring avvisade skrivningen, så inmatningsfältet lämnades som det var. Frigör webbplatsdata och försök igen.",
   "41ba6c0b5c5e8b22": "Den undanlagda prompten överlever inte en omladdning",
   "94d7f150b3f7b291": "Webbläsarens lagring är inte tillgänglig, så undanlagda promptar finns bara i minnet under den här sessionen.",
-  "f421c24666cd8c71": "Den äldsta undanlagda prompten kastades",
-  "1123f816ea2a6e3e": "Du kan lägga undan högst {max} promptar; den äldsta togs bort för att göra plats.",
   "c3a8f9b1b2e7d588": "Undanlagda bilder sparades inte",
   "fc3feba263971bce": "Prompten lades undan, men webbläsarens lagring avvisade dess bilder. De saknas om du laddar om.",
   "9e36559d0fa0cca8": "Undanlagda bilder bifogades inte",
@@ -4851,7 +4846,6 @@
   "55b562c00e37321b": "Kunde inte tvångsstoppa agenten",
   "ede15a83eedec569": "Omgången stoppades; agenten håller fortfarande på att stängas av",
   "f360accf1ccac178": "Omgången stoppades; agentprocessen fortsatte att köras",
-  "5b660a378c56cc91": "{others, plural, =0 {Den delas med andra arbetande trådar. Stoppa dem för att frigöra den.} one {Den delas med {others} arbetande tråd. Stoppa den för att frigöra den.} other {Den delas med {others} arbetande trådar. Stoppa dem för att frigöra den.}}",
   "f5948facf9a10261": "{count, plural, one {Startade {count} tråd i bakgrunden} other {Startade {count} trådar i bakgrunden}}",
   "d2a83704191622a6": "Det gick inte att skicka meddelandena.",
   "c11072d4a6072902": "En bakgrundsprompt kunde inte skickas",
@@ -5301,13 +5295,11 @@
   "9edae9f03274cab1": "Stöd för {platform} upptäcktes inte.",
   "9ceeca01c1c48b48": "Inga {platform}-enheter listades eftersom enhetsidentifieringen rapporterade ett problem.",
   "6cfe3b4931af6f8a": "Xcode är installerat, men ingen iOS-simulator är tillgänglig. Installera en körmiljö i Xcode-inställningarna → Components.",
-  "22750cc2c6dc56c4": "Android SDK är installerat, men ingen virtuell enhet finns. Skapa en i Android Studio → Device Manager.",
   "3e436963e11ea3bc": "{host} startar iOS-simulatorer i molnet med Expo Simulators.",
   "1a6f2df32b8307a2": "{host} startar Android-emulatorer i molnet med Expo Simulators.",
   "600c3e7ff64413cf": "Xcode och iOS-simulatorn är tillgängliga på {host}.",
   "64142a49e6bf92e7": "Xcode och iOS-simulatorn är tillgängliga.",
   "2fbdc66961a873a6": "Android SDK och emulatorn är tillgängliga på {host}.",
-  "41c86e1a0fc8f0d2": "Android SDK och emulatorn är tillgängliga.",
   "7ff8efdb29b93b6d": "Konfigurera enheter",
   "a29a9a0c5fbba6b0": "Granska vad som körs i den här miljön innan du använder simulatorer och emulatorer.",
   "13c051bd01d4daf3": "Simulatorer",
@@ -5499,7 +5491,6 @@
     },
     "-filer."
   ],
-  "774654575f014b55": "Spara den för att öppna den i en app som stöder det här filformatet.",
   "46f943a30e259620": "Ljudet är inte tillgängligt. Öppna {name}",
   "e2cf6b944d1d095d": "Ljudet är inte tillgängligt. Försök igen med {name}",
   "f08fb460ad4617d6": "Läser in {name}",
@@ -6754,8 +6745,6 @@
   "0e3eede94227c151": "Förbereder utcheckning av {term, select, mr {merge requesten} cr {ändringsbegäran} other {pull requesten}}...",
   "f5fd3733da6e3556": "Kunde inte öppna en tråd för utcheckningen",
   "09f38e303898401f": "Kunde inte förbereda utcheckning av {term, select, mr {merge requesten} cr {ändringsbegäran} other {pull requesten}}",
-  "853a77d42f86c918": "Utcheckad, men tråden stannade där den var",
-  "0746dfa692f895cc": "Utcheckningen är redo på `{branch}`. Peka en tråd mot den från grenväljaren och fråga sedan igen.",
   "88db70a96177d202": "Utcheckad här",
   "baa66fde3613022b": "Utcheckad",
   "10feb68552356a08": "Det här repot är på grenen för {term, select, mr {merge requesten} cr {ändringsbegäran} other {pull requesten}}, med en tråd öppen på den.",
@@ -8736,7 +8725,6 @@
   "a9cdd8c7073be920": "Kommandopalett: växla",
   "4e0943e8c7a465d1": "Filväljare: växla",
   "df5fdcdf26a6b52a": "Projektsökning: växla",
-  "a8ff6d33b060736f": "Användning: öppna",
   "a513d51b71b95674": "Tema: välj",
   "1ffd8427452372e1": "Utseende: växla mellan",
   "3a3bb4a7551a87cc": "Temaredigerare: växla",
@@ -9613,7 +9601,6 @@
   "33fbce50a4ea67e6": "Extra CLI-argument som skickas när sessionen startar.",
   "abdee70d90cb26a3": "Komprimera efter 100 000 till 1 000 000 token. Lämna tomt för att använda Claudes standard.",
   "f907b2466603538e": "När en inaktiv tråd över 200 000 token ska komprimeras: när du kommer tillbaka, precis innan dess promptcache går ut, eller aldrig. Åsidosätter standardvärdet i Leverantörer > Avancerat.",
-  "484df18e29b21047": "Google-konton använder din prenumeration; API-nycklar och Agent Platform debiteras efter användning.",
   "931df01584748bf9": "Express-nyckel för Gemini eller Vertex AI. Lagras separat på värden.",
   "8bf0f6ed8dd4b77e": "Krävs för Gemini Enterprise. Agent Platform använder den när ingen API-nyckel är angiven.",
   "7c735c8fbd3fb6e3": "Region för Gemini Enterprise eller Agent Platform.",
@@ -11584,7 +11571,6 @@
   "568556fb7ba81f65": "Öka {label}",
   "2d96fe39105aae8f": "Roterade loggar",
   "1214c77f4bf1ee81": "Webbläsarartefakter",
-  "9831e9c703b3bdd0": "{omitted, plural, one {{environment}: {count} resultat till.} other {{environment}: {count} resultat till.}}",
   "c8192b219451a0d0": "{removed} borttagna, {kept} behållna, {failed} misslyckades",
   "cbd8bf91a856906a": "{removed} borttagna, {kept} behållna",
   "754564dc0b82aff7": "{count, plural, one {Senast körd {when}. {bytes} återvunnet. {count} objekt kunde inte tas bort.} other {Senast körd {when}. {bytes} återvunnet. {count} objekt kunde inte tas bort.}}",
@@ -12436,7 +12422,6 @@
   "d2d071e45a2d6b89": "Välj en miljö för att se gränser.",
   "c9180daea905a0a6": "Välj en miljö för att se användning.",
   "f0297ec79e896a13": "{environment}: {error}",
-  "6dcbf651d51d4023": "{count, plural, one {{formatted} session} other {{formatted} sessioner}}",
   "b01bf98dd90ee819": "API-uppskattning",
   "bab34b28e9ee8e88": "Detaljer om användning utan pris",
   "61571f4542da9903": "{count, plural, one {{formatted} session} other {{formatted} sessioner}}",
@@ -12609,7 +12594,6 @@
   "7755500a4cde5066": "Stäng panelen",
   "b8dcbc93a2ca1861": "Körningen listar det inte längre.",
   "115c69de3202f664": "Öppna",
-  "644eafa9048b62df": "{count, plural, =1 {1:a försöket} =2 {2:a försöket} =3 {3:e försöket} other {försök {count}}}",
   "e39f89c909df4db0": "Kunde inte återuppta körningen",
   "865f034346b82f47": "Avbryta {title}? Dess agenter stoppas och körningen kan inte återupptas.",
   "6bc75632fd9c9136": "Kunde inte avbryta körningen",
@@ -12932,5 +12916,409 @@
   "27d76249d09eb69f": "Granskningsguiden är klar",
   "faa3bb26abb39c93": "Granskningsguiden misslyckades",
   "b7df38b7d8792d78": "Öppna guiden",
-  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide"
+  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide",
+  "6c6e16b9488f8b91": "Scrolla för att läsa allt.",
+  "035aab5e99159bd8": "{count, plural, one {… {hidden} tecken i mitten visas inte.} other {… {hidden} tecken i mitten visas inte.}} Texten slutar med:",
+  "011b1ef726fa9928": "Scrolla i varje del för att läsa allt.",
+  "069e0382ff2496f5": "Din organisations Claude-inställningar stänger av autoläget.",
+  "8ccf7e0def66d339": "Dina Claude-inställningar stänger av autoläget.",
+  "04ac2410d2cc0666": "Projektets Claude-inställningar stänger av autoläget.",
+  "7e27789f5d58960e": "Claudes inställningar stänger av autoläget.",
+  "1a04c8d36a7b29d3": "Installera {fj} 0.6 eller senare från {fjUrl} och kör {fjLogin}, eller installera {gt} 2.0 eller senare från {gtUrl} och kör {gtLogin} för varje Forgejo- eller Gitea-server.",
+  "ed5c85bb4aecb472": "{count, plural, one {{speaker} · {count} tecken} other {{speaker} · {count} tecken}}",
+  "a10d5b8a973379b4": "Skickas direkt till agenix. T3 sparar ingen kopia och agenten ser bara var den lagrades.",
+  "1b799ebfa94c2408": "Godkännande av push-hooks",
+  "81d703184fe5112e": "Köra det här repositoryts push-hooks?",
+  "027b0d65c7a67af6": "Hook-fil",
+  "ade585910165bb52": "Konfigurerad hook",
+  "69150fe436b3a0c2": "{count, plural, one {{count} felaktig eller inkonsekvent användningspost hoppades över; användningen kan vara ofullständig.} other {{count} felaktiga eller inkonsekventa användningsposter hoppades över; användningen kan vara ofullständig.}}",
+  "90dfebe26eb86b2d": "Sidans valalternativ",
+  "71ed7c0da0b93c77": "Ditt nästa meddelande startar om agenten. Den här konversationen behålls.",
+  "33194f3e1b80f838": [
+    "Hämta en från Använd T3 Code i en annan app (MCP), Inställningar → Delning och åtkomst eller",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": "t3 auth pairing create"
+    },
+    " på den här datorn."
+  ],
+  "c7f5c98f1e79cc6c": "{count, plural, one {Visa {count} bildbilaga till} other {Visa {count} bildbilagor till}}",
+  "796b81c4875c4feb": [
+    "Appen ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " behöver en nyare ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    "-server i den här miljön. Uppdatera servern för att använda den."
+  ],
+  "f3c70064a22a0c76": "{terminalLabel} rad {lineStart}",
+  "8ba6febaabeb6f14": "{terminalLabel} rader {lineStart}–{lineEnd}",
+  "46f927ee332c1065": "{others, plural, =0 {Den delas med andra arbetande trådar. Stoppa dem för att frigöra den.} one {Den delas med {others} arbetande tråd. Stoppa den för att frigöra den.} other {Den delas med {others} arbetande trådar. Stoppa dem för att frigöra den.}}",
+  "7a61689a0b789db0": [
+    "Premier · upp till ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " tunnlar"
+  ],
+  "eadafc8408e122aa": [
+    "Pro · upp till ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " tunnlar.",
+    " ",
+    {
+      "t": "a",
+      "i": 2,
+      "c": "Uppgradera på T3 Chat"
+    },
+    " ",
+    "till Premier för ",
+    {
+      "i": 3,
+      "k": "_gt_value_3",
+      "v": "v"
+    },
+    "."
+  ],
+  "b50f44cd6c5c9bfa": [
+    {
+      "t": "a",
+      "i": 1,
+      "c": "Uppgradera på T3 Chat"
+    },
+    " ",
+    "för fler tunnlar"
+  ],
+  "ac298836b1483a1a": [
+    "Bekräfta på",
+    " ",
+    {
+      "t": "a",
+      "i": 1,
+      "c": "t3.chat"
+    },
+    " och välj sedan Uppdatera."
+  ],
+  "5f7f976fec024153": [
+    "”",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "” tas bort från det här kontot."
+  ],
+  "3683040758069062": [
+    "T3 Code laddar ned och installerar version",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " lokalt."
+  ],
+  "d783af11f0615e84": [
+    "Ange lösenordet eller verifieringskoden som krävs av",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    },
+    ". T3 Code skickar ditt svar till den lokala SSH-processen och behåller det i minnet för att återanvända det för den här värden. T3 Code skriver det inte till disk."
+  ],
+  "31a71fec6b5f2bf3": "Android-enheter",
+  "dbc3908dc1f730ab": "Android SDK är installerat, men ingen Android-enhet hittades. Anslut en telefon med USB-felsökning påslagen, eller skapa en virtuell enhet i Android Studio → Device Manager.",
+  "2d99f80191b88ee4": "Android SDK är tillgängligt.",
+  "d3170aa2bb08efbd": "Spara den för att öppna den i en app som stöder det här filformatet.",
+  "1505e983a4f9b08d": [
+    "Starta om T3 Code på ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "."
+  ],
+  "71f3822326109c8e": [
+    "T3 Code samlar in anonym användningsdata för att förbättra appen. Se",
+    " ",
+    {
+      "t": "a",
+      "i": 1,
+      "c": "integritetspolicyn"
+    },
+    " för att välja bort det."
+  ],
+  "b33f35083757b42c": [
+    "Se",
+    " ",
+    {
+      "t": "a",
+      "i": 1,
+      "c": "integritetspolicyn"
+    },
+    "."
+  ],
+  "a766a8ac2670096c": "{count, plural, one {{count} merge inläst} other {{count} merges inlästa}}",
+  "4244ad5e8e097a55": [
+    "Låt T3 Code läsa cookies från ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "8f8f31363cbae72f": [
+    "För att importera cookies från ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " behöver T3 Code Full skivåtkomst. Aktivera det i Systeminställningar och kom sedan tillbaka för att slutföra importen. Du kan återkalla det igen när importen är klar."
+  ],
+  "302d4a8ec8a13479": [
+    "Stäng av inspelning i T3 Code för att stoppa den. Ta bort kortkommandot från ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "för att frigöra tangenterna."
+  ],
+  "f264722f7ad117ad": [
+    "T3 Code på ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " stoppar, bygger om sin databas och startar igen. Det är offline i cirka ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " min. Agenter som körs stoppas vid omstarten."
+  ],
+  "0ca6fd2b8fcab2c3": "Användning: Visa eller dölj",
+  "ce6a3933a976ac7e": [
+    "Låt enhetspanelen hyra simulatorer och emulatorer från din egen",
+    " ",
+    {
+      "t": "a",
+      "i": 1,
+      "c": "Simlock"
+    },
+    "-",
+    "pool, tillagd under",
+    " ",
+    {
+      "t": "Link",
+      "i": 2,
+      "c": "Enheter"
+    },
+    ". En alfaversion som kan ändras eller sluta fungera. T3 Code installerar aldrig Simlock."
+  ],
+  "73da41e93823fd71": [
+    "Vi rekommenderar inte att du hanterar flera ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "-konton i T3 Code.",
+    " ",
+    {
+      "t": "a",
+      "i": 2,
+      "c": "Mer info"
+    }
+  ],
+  "9610fb9f4d9849ec": "Google-konto och Gemini Enterprise använder din befintliga plan. Gemini API-nyckel och Agent Platform debiteras per användning via din nyckel eller ditt Google Cloud-projekt.",
+  "9fd31461cee8ff82": "{count, plural, one {{count} process} other {{count} processer}}",
+  "36d52134b8b8d455": "{count, plural, one {{count} rutt} other {{count} rutter}}",
+  "69dc1b9968c66243": [
+    "Uppdatera T3 Code på ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " för att hantera dess hemlighetsleverantörer."
+  ],
+  "d9e33a2a8d404a96": "{omitted, plural, one {{environment}: {count} resultat till.} other {{environment}: {count} resultat till.}}",
+  "b93d2ec53e944576": [
+    "Körs: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " från",
+    " ",
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "k": "_gt_value_3",
+        "v": "v"
+      }
+    }
+  ],
+  "ae9958ee0d8ed8e8": [
+    "Körning: inaktiverad från",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ],
+  "a4579e548b768663": "Visa sidofältet",
+  "0e34c3076c08feb2": [
+    {
+      "t": "span",
+      "i": 1,
+      "c": [
+        "↻ +",
+        {
+          "i": 2,
+          "k": "_gt_value_2",
+          "v": "v"
+        },
+        "%"
+      ]
+    },
+    " ",
+    "om ",
+    {
+      "i": 3,
+      "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "a2bbf464a3be4882": "{count, plural, =1 {1:a försöket} =2 {2:a försöket} =3 {3:e försöket} other {försök {count}}}",
+  "7150557773b3818b": "I kö",
+  "efbeb3993ee2c3f5": "Köar för {pool}",
+  "0398ca6c1d24b92d": "i kö, näst på tur",
+  "0af6d5ffd5166214": "{count, plural, one {i kö, {count} före} other {i kö, {count} före}}",
+  "49be26a27dcb30e5": "köade",
+  "4e96712d839ccbff": "{who} svarade {choice}",
+  "19097cfb8f5a79cf": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " svarade",
+    " ",
+    {
+      "t": "span",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "k": "_gt_value_3",
+        "v": "v"
+      }
+    },
+    "."
+  ],
+  "e7bbf693910057bf": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " svarade",
+    " ",
+    {
+      "t": "span",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "k": "_gt_value_3",
+        "v": "v"
+      }
+    },
+    ": ",
+    {
+      "i": 4,
+      "k": "_gt_value_4",
+      "v": "v"
+    }
+  ],
+  "3759768c5d342c22": [
+    "besvarad",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "e114d37b32ab0dc7": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " kräver en anledning."
+  ],
+  "91aadfc843c600de": "Verifiera Google-konto",
+  "201490988858b511": "återkallad av {by}",
+  "99451a5d2d40440f": "Återkallad av {by}.",
+  "3ee30a50b70fffab": "Återkallad av {by}: {reason}",
+  "92e129bf413a1220": "återkallad",
+  "800966eb58181745": "Kontrollerar vilka språk modellen stöder…",
+  "410dded6e21c280d": "Undanlagringen är full",
+  "1af8d12ac21cb183": "Du kan lägga undan högst {max} promptar. Återställ eller ta bort en för att göra plats; inmatningsfältet lämnades som det var.",
+  "381ceed77cb8b2b3": "Stoppa {name}",
+  "5b9fda36b610d25c": "Stoppa",
+  "1d372f6d555dde3c": "Stoppa alla enheter",
+  "06d3fe3e6b255d15": [
+    "+",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " till"
+  ],
+  "f1b18820c0ab93ac": [
+    "+",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " till i Länkade objekt"
+  ]
 }

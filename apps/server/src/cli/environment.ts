@@ -1,6 +1,7 @@
 import {
   AuthMcpClientAccess,
   EnvironmentId,
+  ExecutionEnvironmentDescriptor,
   PeerLinkError,
   peerLinkFailureKind,
   type PeerLinkSummary,
@@ -86,6 +87,10 @@ const jsonFlag = Flag.Boolean("json").pipe(
 
 const encodeLinks = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Array(Schema.toEncoded(Schema.Unknown))),
+);
+
+const encodeEnvironmentDescriptor = Schema.encodeEffect(
+  Schema.fromJsonString(ExecutionEnvironmentDescriptor),
 );
 
 const formatLinks = (links: ReadonlyArray<PeerLinkSummary>) =>
@@ -205,6 +210,33 @@ const readLinkBatch = Effect.fn("environment.readLinkBatch")(function* (from: st
   return yield* fs.readFileString(yield* expandHomePath(from));
 });
 
+/** @public */
+export const readPairingCode = Effect.fn("cli.environment.readPairingCode")(function* (
+  argument: string,
+) {
+  if (argument !== "-") return argument;
+  const stdio = yield* Stdio.Stdio;
+  const code = (yield* stdio.stdin.pipe(
+    Stream.decodeText(),
+    Stream.mkString,
+    Effect.mapError(
+      (cause) =>
+        new PeerLinkError({
+          reason: "pairing_rejected",
+          message: "Could not read the pairing code from standard input.",
+          cause,
+        }),
+    ),
+  )).trim();
+  if (code.length === 0) {
+    return yield* new PeerLinkError({
+      reason: "pairing_rejected",
+      message: "The pairing code read from standard input is empty.",
+    });
+  }
+  return code;
+});
+
 const environmentLinkCommand = Command.make("link", {
   ...authLocationFlags,
   url: Argument.String("url").pipe(
@@ -218,12 +250,20 @@ const environmentLinkCommand = Command.make("link", {
     Flag.atLeast(0),
   ),
   pairingCode: Flag.String("pairing-code").pipe(
-    Flag.withDescription("A pairing code from the other environment (`t3 pair` there)."),
+    Flag.withDescription(
+      "A pairing code from the other environment (`t3 pair` there), or - to read it from stdin.",
+    ),
     Flag.optional,
   ),
   from: Flag.String("from").pipe(
     Flag.withDescription(
       "Link several environments: a file with one `<url> <pairing-code>` per line, or - for stdin. Environments already linked are left as they are.",
+    ),
+    Flag.optional,
+  ),
+  expectedEnvironmentId: Flag.String("expect-environment-id").pipe(
+    Flag.withDescription(
+      "Only send the pairing code to addresses that answer as this environment.",
     ),
     Flag.optional,
   ),
@@ -249,6 +289,11 @@ const environmentLinkCommand = Command.make("link", {
             detail: "--from takes its addresses and pairing codes from the file.",
           });
         }
+        if (Option.isSome(flags.expectedEnvironmentId)) {
+          return yield* new EnvironmentLinkUsageError({
+            detail: "--expect-environment-id cannot be used with --from.",
+          });
+        }
         const text = yield* readLinkBatch(flags.from.value);
         return yield* runWithPeerLinks(flags, (links) => linkBatch(links, text, flags.access));
       }
@@ -258,7 +303,7 @@ const environmentLinkCommand = Command.make("link", {
         });
       }
       const url = flags.url.value;
-      const pairingCode = flags.pairingCode.value;
+      const pairingCode = yield* readPairingCode(flags.pairingCode.value);
       return yield* runWithPeerLinks(flags, (links) =>
         Effect.gen(function* () {
           const linked = yield* links.link({
@@ -266,11 +311,49 @@ const environmentLinkCommand = Command.make("link", {
             alternateUrls: flags.alternateUrl,
             pairingCode,
             access: flags.access,
+            ...Option.match(flags.expectedEnvironmentId, {
+              onNone: () => ({}),
+              onSome: (value) => ({ expectedEnvironmentId: EnvironmentId.make(value) }),
+            }),
           });
           yield* Console.log(
             `Linked ${linked.label} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n`,
           );
         }),
+      );
+    }),
+  ),
+);
+
+const environmentDescribeCommand = Command.make("describe", {
+  ...authLocationFlags,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Show this environment's id, platform and capabilities without starting its server.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const logLevel = yield* GlobalFlag.LogLevel;
+      const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
+      const descriptor = yield* Effect.gen(function* () {
+        const environment = yield* ServerEnvironment.ServerEnvironment;
+        return yield* environment.getDescriptor;
+      }).pipe(
+        Effect.provide(
+          ServerEnvironment.layer.pipe(
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(ServerConfig.layer(config)),
+            Layer.provide(
+              Layer.succeed(References.MinimumLogLevel, flags.json ? "Error" : config.logLevel),
+            ),
+          ),
+        ),
+      );
+      yield* Console.log(
+        flags.json
+          ? `${yield* encodeEnvironmentDescriptor(descriptor)}\n`
+          : `${descriptor.label} (${descriptor.environmentId})\n`,
       );
     }),
   ),
@@ -319,8 +402,11 @@ const environmentUnlinkCommand = Command.make("unlink", {
 );
 
 export const environmentCommand = Command.make("environment").pipe(
-  Command.withDescription("Link other M3 Code environments, so agents here can work there."),
+  Command.withDescription(
+    "Link other M3 Code environments, or show this one's id and capabilities.",
+  ),
   Command.withSubcommands([
+    environmentDescribeCommand,
     environmentLinkCommand,
     environmentListCommand,
     environmentUnlinkCommand,

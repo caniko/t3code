@@ -42,6 +42,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -200,6 +201,7 @@ const claudeProviderInstance = {
 
 const antigravityInstanceId = ProviderInstanceId.make("antigravity_test");
 const antigravityDriver = ProviderDriverKind.make("antigravity");
+const trustedPoolRoute = "a".repeat(64);
 const antigravityProviderInstance = {
   ...providerInstance,
   instanceId: antigravityInstanceId,
@@ -210,6 +212,7 @@ const antigravityProviderInstance = {
     ...orchestrationAdapter,
     instanceId: antigravityInstanceId,
     driver: antigravityDriver,
+    getFleetixPoolQuotaRoute: () => Effect.succeed<string | undefined>(trustedPoolRoute),
     getCapabilities: () =>
       Effect.succeed({
         ...CodexProviderCapabilitiesV2,
@@ -218,17 +221,23 @@ const antigravityProviderInstance = {
   },
 } satisfies ProviderInstance;
 
+const loadedAntigravityConfig = { driver: antigravityDriver, enabled: true };
+
 const layerTestProviderInstanceRegistry = Layer.merge(
   ModelManifest.layerTest,
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
-    getInstance: (instanceId) =>
+    getInstance: (instanceId, expectedConfig) =>
       Effect.succeed(
         [
           providerInstance,
           alternateProviderInstance,
           claudeProviderInstance,
           antigravityProviderInstance,
-        ].find((instance) => instanceId === instance.instanceId),
+        ].find(
+          (instance) =>
+            instanceId === instance.instanceId &&
+            (expectedConfig === undefined || Equal.equals(loadedAntigravityConfig, expectedConfig)),
+        ),
       ),
     listInstances: Effect.succeed([
       providerInstance,
@@ -368,7 +377,7 @@ const layerTest = Layer.mergeAll(
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
@@ -11650,6 +11659,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           assert.deepEqual(pendingStarts[0]?.request, {
             type: "provider-turn.start",
             runId: source.id,
+            providerInstanceId: source.providerInstanceId,
           });
         }
         const afterRetries = yield* orchestrator.getThreadProjection(threadId);
@@ -11761,7 +11771,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           );
           assert.deepEqual(
             starts.filter((effect) => effect.status === "pending").map((effect) => effect.request),
-            [{ type: "provider-turn.start", runId: run.id }],
+            [
+              {
+                type: "provider-turn.start",
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+              },
+            ],
           );
         });
         yield* recovery.reconcile(trigger);
@@ -12895,7 +12911,7 @@ it.layer(layerTest)("snooze queued runs", (it) => {
       }),
   );
 
-  it.effect.each(["notification", "user"] as const)(
+  it.effect.each(["notification", "scheduled-task", "user"] as const)(
     "a %s message on a snoozed thread keeps the snooze only when automatic",
     (kind) =>
       Effect.gen(function* () {
@@ -12931,8 +12947,8 @@ it.layer(layerTest)("snooze queued runs", (it) => {
           attachments: [],
           modelSelection,
           dispatchMode: { type: "queue_after_active" },
-          createdBy: kind === "user" ? "user" : "agent",
-          creationSource: kind === "user" ? "web" : "provider",
+          createdBy: kind === "notification" ? "agent" : "user",
+          creationSource: kind === "notification" ? "provider" : "web",
           ...(kind === "notification"
             ? {
                 notification: {
@@ -12942,11 +12958,15 @@ it.layer(layerTest)("snooze queued runs", (it) => {
                 },
               }
             : {}),
+          ...(kind === "scheduled-task"
+            ? { scheduledTaskId: ScheduledTaskId.make(`scheduled-task:${threadId}`) }
+            : {}),
         });
         const thread = (yield* orchestrator.getThreadProjection(threadId)).thread;
         if (kind === "user") {
           assert.isNull(thread.snoozedUntil);
         } else {
+          assert.isNotNull(thread.snoozedUntil);
           assert.equal(DateTime.formatIso(thread.snoozedUntil!), snoozedUntil);
         }
       }),
@@ -13987,6 +14007,19 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "resume",
     "resume-started",
     "resume-untagged",
+    "pool-chain",
+    "pool-restart-chain",
+    "settings-off",
+    "model-switch",
+    "options-switch",
+    "provider-switch",
+    "legacy-model-switch",
+    "pool-route-change",
+    "pool-route-unverified",
+    "pool-saved-config-change",
+    "pool-provider-disabled",
+    "queued-model-switch",
+    "default-model",
     "queued-resume",
     "rearm",
     "snooze-race",
@@ -14006,13 +14039,42 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const events = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
       const threadId = ThreadId.make(`recovery:${scenario}`);
       const projectId = ProjectId.make(`recovery:project:${scenario}`);
+      const poolChain = scenario === "pool-chain" || scenario === "pool-restart-chain";
+      const routeChanged = scenario === "pool-route-change" || scenario === "pool-route-unverified";
+      const savedConfigChanged = scenario === "pool-saved-config-change";
+      const providerDisabled = scenario === "pool-provider-disabled";
+      const initialSelection =
+        scenario === "resume" ||
+        poolChain ||
+        routeChanged ||
+        savedConfigChanged ||
+        providerDisabled ||
+        scenario === "default-model" ||
+        (scenario.endsWith("-switch") && scenario !== "legacy-model-switch")
+          ? {
+              instanceId: antigravityInstanceId,
+              model: scenario === "default-model" ? "antigravity-default" : "gemini-4-neon",
+            }
+          : modelSelection;
+      const switchedSelection =
+        scenario === "options-switch"
+          ? { ...initialSelection, options: [{ id: "reasoningEffort", value: "high" }] }
+          : scenario === "provider-switch"
+            ? modelSelection
+            : {
+                ...initialSelection,
+                model: scenario === "legacy-model-switch" ? "gpt-5.5" : "gemini-4-argon",
+              };
+      const hasQueued = scenario === "queued-resume" || scenario === "queued-model-switch";
       yield* seedProject({
         projectId,
         title: "Recovery project",
         workspaceRoot: process.cwd(),
-        defaultModelSelection: modelSelection,
+        defaultModelSelection: initialSelection,
         createdAt: DateTime.formatIso(yield* DateTime.now),
       });
       yield* orchestrator.dispatch({
@@ -14021,7 +14083,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         threadId,
         projectId,
         title: "Limited thread",
-        modelSelection,
+        modelSelection: initialSelection,
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: null,
@@ -14040,7 +14102,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         createdBy: "user",
         creationSource: "web",
       });
-      if (scenario === "queued-resume") {
+      if (hasQueued) {
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make(`recovery:queued:${scenario}`),
@@ -14048,6 +14110,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           messageId: MessageId.make(`recovery:queued:${scenario}`),
           text: "Run after recovery.",
           attachments: [],
+          ...(scenario === "queued-model-switch" ? { modelSelection: switchedSelection } : {}),
           dispatchMode: { type: "queue_after_active" },
           createdBy: "user",
           creationSource: "web",
@@ -14071,7 +14134,14 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
             type: "run.updated",
             threadId,
             occurredAt: now,
-            payload: { ...run, status: "failed", completedAt: now },
+            payload: {
+              ...run,
+              status: "failed",
+              completedAt: now,
+              ...(scenario === "queued-model-switch"
+                ? { workspacePreparation: { type: "worktree" as const, baseRef: "main" } }
+                : {}),
+            },
           },
           {
             id: EventId.make(`recovery:error:${scenario}`),
@@ -14097,7 +14167,13 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
               failure: {
                 class: "usage_limit",
                 message: "Plan limit reached.",
-                code: "usageLimitExceeded",
+                code:
+                  initialSelection.instanceId === antigravityInstanceId
+                    ? "FLEETIX_POOL_QUOTA"
+                    : "usageLimitExceeded",
+                ...(initialSelection.instanceId === antigravityInstanceId
+                  ? { fleetixPoolQuotaRoute: trustedPoolRoute }
+                  : {}),
                 retryable: null,
                 resetAt,
               },
@@ -14105,12 +14181,12 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           },
         ],
       });
-      if (scenario === "queued-resume") {
+      if (hasQueued) {
         const queuedRun = projection.runs[1]!;
         yield* events.write({
           events: [
             {
-              id: EventId.make("recovery:held:queued-resume"),
+              id: EventId.make(`recovery:held:${scenario}`),
               type: "run.updated",
               threadId,
               runId: queuedRun.id,
@@ -14182,6 +14258,14 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       }
       const snooze = scenario === "wake" || scenario === "cancel-resume-keep-snooze";
       const autoResume = scenario !== "wake";
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        autoResumeLimitedThreads: autoResume,
+        snoozeLimitedThreads: snooze,
+        providerInstances: {
+          [antigravityInstanceId]: loadedAntigravityConfig,
+        },
+      });
       const arm = limitRecoveryCommand(shell, autoResume, DateTime.toEpochMillis(now), snooze);
       assert(arm?.type === "thread.metadata.update" && arm.limitRecovery != null);
       const automaticArm = {
@@ -14189,6 +14273,20 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         threadId,
         limitRecovery: arm.limitRecovery,
       };
+      if (scenario === "settings-off") {
+        const candidate = (yield* projections.getLimitRecoveryCandidates({
+          now,
+          autoResume: true,
+          snooze: false,
+        })).find((row) => row.id === threadId);
+        assert.isDefined(candidate);
+        yield* settings.updateSettings({ autoResumeLimitedThreads: false });
+        yield* orchestrator.autoArmLimitRecovery(automaticArm);
+        assert.isNull(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.limitRecovery ?? null,
+        );
+        return;
+      }
       const stopBeforeArm =
         scenario === "stop-before-arm" || scenario === "stop-before-arm-mismatched-recovery";
       if (stopBeforeArm) {
@@ -14355,22 +14453,94 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.snoozedUntil);
       }
       assert.isNull(limitRecoveryCommand(armedShell, true, DateTime.toEpochMillis(now)));
+      const earlyCommandId = CommandId.make(`recovery:early:${scenario}`);
       yield* orchestrator.dispatch({
         type: "message.dispatch",
-        commandId: CommandId.make(`recovery:early:${scenario}`),
+        commandId: earlyCommandId,
         messageId: MessageId.make(`recovery:early:${scenario}`),
         threadId,
         usageLimitContinuationOfRunId: run.id,
+        ...((scenario === "resume" || scenario === "pool-chain") &&
+        armedShell.limitRecovery?.requestId !== undefined
+          ? { usageLimitRecoveryRequestId: armedShell.limitRecovery.requestId }
+          : {}),
         text: "Continue where you left off.",
         attachments: [],
         dispatchMode: { type: "start_immediately" },
         createdBy: "user",
         creationSource: "server",
       });
-      assert.lengthOf(
-        (yield* orchestrator.getThreadProjection(threadId)).runs,
-        scenario === "queued-resume" ? 2 : 1,
-      );
+      assert.lengthOf(yield* outbox.listByCommandId(earlyCommandId), 0);
+      assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, hasQueued ? 2 : 1);
+      if (scenario === "resume") {
+        yield* (yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService).reconcile(
+          "startup",
+        );
+        assert.deepEqual(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.limitRecovery,
+          armedShell.limitRecovery,
+        );
+        assert.isUndefined(
+          (yield* projections.getLimitRecoveryCandidates({
+            now,
+            autoResume: true,
+            snooze: false,
+          })).find((row) => row.id === threadId),
+        );
+      }
+      if (
+        scenario === "model-switch" ||
+        scenario === "options-switch" ||
+        scenario === "legacy-model-switch" ||
+        scenario === "provider-switch"
+      ) {
+        const current = yield* orchestrator.getThreadProjection(threadId);
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make(`recovery:selection:${scenario}`),
+              type: "thread.metadata-updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...current.thread,
+                modelSelection: switchedSelection,
+                providerInstanceId: switchedSelection.instanceId,
+              },
+            },
+          ],
+        });
+      }
+      using _route = routeChanged
+        ? vi
+            .spyOn(antigravityProviderInstance.orchestrationAdapter, "getFleetixPoolQuotaRoute")
+            .mockImplementation(() =>
+              Effect.succeed(scenario === "pool-route-change" ? "b".repeat(64) : undefined),
+            )
+        : undefined;
+      if (providerDisabled) {
+        yield* settings.updateSettings({
+          projectSettingsOverrides: {
+            [projectId]: { providerInstances: { [antigravityInstanceId]: { enabled: false } } },
+          },
+        });
+      }
+      if (savedConfigChanged) {
+        // The test registry still serves the originally loaded instance after the settings save.
+        yield* settings.updateSettings({
+          providerInstances: {
+            [antigravityInstanceId]: {
+              driver: antigravityDriver,
+              enabled: true,
+              config: { authMethod: "agent-platform", gcpProject: "test", gcpLocation: "global" },
+            },
+          },
+        });
+        assert.equal(
+          yield* antigravityProviderInstance.orchestrationAdapter.getFleetixPoolQuotaRoute(),
+          trustedPoolRoute,
+        );
+      }
       yield* TestClock.adjust("1 minute");
       const resume = limitRecoveryCommand(
         armedShell,
@@ -14494,10 +14664,182 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       }
       const before = yield* orchestrator.getThreadProjection(threadId);
       if (resume !== null) {
-        yield* orchestrator.dispatch(resume);
-        yield* orchestrator.dispatch(resume);
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* threads.dispatch(resume);
+        yield* threads.dispatch(resume);
       }
       const after = yield* orchestrator.getThreadProjection(threadId);
+      if (scenario === "legacy-model-switch") {
+        assert.deepEqual(after.runs.at(-1)?.modelSelection, switchedSelection);
+      }
+      if (
+        (scenario.endsWith("-switch") && scenario !== "legacy-model-switch") ||
+        routeChanged ||
+        savedConfigChanged ||
+        providerDisabled ||
+        scenario === "default-model"
+      ) {
+        assert.lengthOf(yield* outbox.listByCommandId(resume!.commandId), 0);
+        assert.isFalse(after.thread.limitRecovery?.autoResume);
+        for (const seconds of [0, 5, 10]) {
+          const tick = DateTime.add(yield* DateTime.now, { seconds });
+          const candidates = yield* projections.getLimitRecoveryCandidates({
+            now: tick,
+            autoResume: true,
+            snooze: false,
+          });
+          assert.isFalse(candidates.some((row) => row.id === threadId));
+        }
+      }
+      if (poolChain) {
+        assert(resume?.type === "message.dispatch");
+        const continuation = after.runs.at(-1)!;
+        assert.equal(continuation.usageLimitContinuationOfRunId, run.id);
+        assert.deepEqual(continuation.modelSelection, initialSelection);
+        assert.lengthOf(
+          (yield* outbox.listByCommandId(resume.commandId)).filter(
+            (effect) => effect.request.type === "provider-turn.start",
+          ),
+          1,
+        );
+        const completedAt = yield* DateTime.now;
+        if (scenario === "pool-chain") {
+          const claimed = yield* events.writeIfRunCurrent({
+            threadId,
+            runId: continuation.id,
+            activeAttemptId: continuation.activeAttemptId!,
+            expectedStatus: "starting",
+            disarmLimitRecovery: {
+              runId: run.id,
+              eventId: EventId.make("recovery:pool-chain:disarm"),
+              occurredAt: completedAt,
+            },
+            events: [
+              {
+                id: EventId.make("recovery:pool-chain:claimed"),
+                type: "run.updated",
+                threadId,
+                runId: continuation.id,
+                occurredAt: completedAt,
+                payload: { ...continuation, status: "running", startedAt: completedAt },
+              },
+            ],
+          });
+          assert.isTrue(claimed.committed);
+          assert.isFalse(
+            (yield* orchestrator.getThreadProjection(threadId)).thread.limitRecovery?.autoResume,
+          );
+        }
+        const sweep = { now: completedAt, autoResume: true, snooze: false };
+        assert.isUndefined(
+          (yield* projections.getLimitRecoveryCandidates(sweep)).find((row) => row.id === threadId),
+        );
+        const nextReset = DateTime.formatIso(DateTime.add(completedAt, { minutes: 1 }));
+        const error = after.turnItems.find(
+          (item) => item.runId === run.id && item.type === "error",
+        );
+        assert(error?.type === "error");
+        let blockedRun = continuation;
+        if (scenario === "pool-restart-chain") {
+          // Restart recovery emits this command after cancelling the started source.
+          for (const hop of [1, 2]) {
+            yield* events.write({
+              events: [
+                {
+                  id: EventId.make(`recovery:pool-restart:cancelled:${hop}`),
+                  type: "run.updated",
+                  threadId,
+                  runId: blockedRun.id,
+                  occurredAt: completedAt,
+                  payload: {
+                    ...blockedRun,
+                    status: "cancelled",
+                    startedAt: completedAt,
+                    completedAt,
+                  },
+                },
+              ],
+            });
+            yield* orchestrator.dispatch({
+              ...resume,
+              commandId: CommandId.make(`recovery:pool-restart:resume:${hop}`),
+              messageId: MessageId.make(`recovery:pool-restart:resume:${hop}`),
+              usageLimitContinuationOfRunId: undefined,
+              usageLimitRecoveryRequestId: undefined,
+              restartContinuationOfRunId: blockedRun.id,
+              modelSelection: initialSelection,
+            });
+            const restarted = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+            assert.equal(restarted.restartContinuationOfRunId, blockedRun.id);
+            assert.isUndefined(restarted.usageLimitContinuationOfRunId);
+            blockedRun = restarted;
+          }
+        }
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make(`recovery:${scenario}:continuation-failed`),
+              type: "run.updated",
+              threadId,
+              runId: blockedRun.id,
+              occurredAt: completedAt,
+              payload: { ...blockedRun, status: "failed", startedAt: completedAt, completedAt },
+            },
+            {
+              id: EventId.make(`recovery:${scenario}:continuation-error`),
+              type: "turn-item.updated",
+              threadId,
+              occurredAt: completedAt,
+              payload: {
+                ...error,
+                id: TurnItemId.make(`recovery:${scenario}:second-error`),
+                runId: blockedRun.id,
+                nodeId: blockedRun.rootNodeId,
+                updatedAt: completedAt,
+                failure: { ...error.failure, resetAt: nextReset },
+              },
+            },
+          ],
+        });
+        assert.isUndefined(
+          (yield* projections.getLimitRecoveryCandidates(sweep)).find((row) => row.id === threadId),
+        );
+        const limitRecovery = { runId: blockedRun.id, resetAt: nextReset, autoResume: true };
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          autoResumeLimitedThreads: true,
+        });
+        yield* orchestrator.autoArmLimitRecovery({
+          commandId: CommandId.make(`recovery:${scenario}:auto-arm`),
+          threadId,
+          limitRecovery,
+        });
+        assert.notEqual(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.limitRecovery?.runId,
+          blockedRun.id,
+        );
+        const requestId = CommandId.make(`recovery:${scenario}:existing-arm`);
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: requestId,
+          threadId,
+          limitRecovery,
+        });
+        yield* TestClock.adjust("1 minute");
+        const due = yield* DateTime.now;
+        const candidate = (yield* projections.getLimitRecoveryCandidates({
+          now: due,
+          autoResume: false,
+          snooze: false,
+        })).find((row) => row.id === threadId);
+        assert.isDefined(candidate);
+        const second = limitRecoveryCommand(candidate!, false, DateTime.toEpochMillis(due));
+        assert(second?.type === "message.dispatch");
+        assert.equal(second.usageLimitRecoveryRequestId, requestId);
+        yield* orchestrator.dispatch(second);
+        const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        assert.equal(resumed.usageLimitContinuationOfRunId, blockedRun.id);
+        assert.lengthOf(yield* outbox.listByCommandId(second.commandId), 1);
+      }
       if (
         scenario === "resume" ||
         scenario === "resume-started" ||
@@ -14613,6 +14955,8 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           (scenario === "resume" ||
           scenario === "resume-started" ||
           scenario === "resume-untagged" ||
+          poolChain ||
+          scenario === "legacy-model-switch" ||
           stopBeforeArm ||
           scenario === "queued-resume" ||
           scenario === "independent-patches" ||
@@ -14626,6 +14970,8 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           (scenario === "resume" ||
           scenario === "resume-started" ||
           scenario === "resume-untagged" ||
+          poolChain ||
+          scenario === "legacy-model-switch" ||
           stopBeforeArm ||
           scenario === "queued-resume" ||
           scenario === "independent-patches" ||

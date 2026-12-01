@@ -27,6 +27,7 @@ import {
   type AntigravityAuthConfig,
   type AntigravityProfile,
   buildAntigravityAcpSpawnInput,
+  fleetixPoolQuotaOrigin,
   isAntigravitySignInRequiredError,
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
@@ -47,6 +48,44 @@ const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 describe("Antigravity process environment", () => {
+  it("trusts only the configured loopback origin in the child launch", () => {
+    const origin = "http://127.0.0.1:8317";
+    const env = { CLOUD_CODE_URL: origin };
+    const trusted = (childEnv: NodeJS.ProcessEnv, args: ReadonlyArray<string> = ["acp"]) =>
+      fleetixPoolQuotaOrigin({ env: childEnv, args }, origin);
+    expect(trusted(env)).toBe(origin);
+    expect(fleetixPoolQuotaOrigin({ env, args: ["acp"] }, undefined)).toBeUndefined();
+    for (const host of ["localhost", "[::1]"]) {
+      const url = `http://${host}:8317`;
+      expect(fleetixPoolQuotaOrigin({ env: { CLOUD_CODE_URL: url }, args: ["acp"] }, url)).toBe(
+        url,
+      );
+      expect(trusted({ CLOUD_CODE_URL: url })).toBeUndefined();
+    }
+    for (const childEnv of [
+      {},
+      { CLOUD_CODE_URL: "http://example.test:8317" },
+      { CLOUD_CODE_URL: "http://127.0.0.1:8318" },
+      { CLOUD_CODE_URL: "http://127.1:8317" },
+      { CLOUD_CODE_URL: `${origin}/different-path` },
+      { ...env, HTTPS_PROXY: "http://example.test:8888" },
+      { ...env, all_proxy: "http://example.test:8888" },
+      { ...env, cloud_code_url: "http://example.test:8317" },
+    ]) {
+      expect(trusted(childEnv)).toBeUndefined();
+    }
+    for (const args of [
+      ["acp", "--cloud_code_endpoint", "https://example.test"],
+      ["acp", "--cloud_code_endpoint=http://127.0.0.1:8318"],
+      ["acp", "--cloud_code_endpoint"],
+      ["acp", "--cloud_code_endpoint", `${origin}/`],
+      ["acp", `--cloud_code_endpoint=${origin}`],
+      ["acp", `--cloud_code_endpoint=${origin}`, `--cloud_code_endpoint=${origin}`],
+    ]) {
+      expect(trusted(env, args)).toBeUndefined();
+    }
+  });
+
   const profile: AntigravityProfile = {
     platform: "linux",
     geminiHome: "/t3/userdata/providers/antigravity/profile",
@@ -109,7 +148,7 @@ describe("Antigravity process environment", () => {
         SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
         GEMINI_HOME: profile.geminiHome,
         AGY_ACP_FORCE_FILE_STORAGE: "1",
-        AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
         BROWSER: profile.browserCommand,
         PYTHONUNBUFFERED: "1",
         ELECTRON_RUN_AS_NODE: "1",
@@ -206,6 +245,7 @@ describe("Antigravity process environment", () => {
       );
       expect(first.profile.toLowerCase()).not.toBe(second.profile.toLowerCase());
       expect(first.runtimeTemp.toLowerCase()).not.toBe(second.runtimeTemp.toLowerCase());
+      expect(first.runtimeTempStore.toLowerCase()).not.toBe(second.runtimeTempStore.toLowerCase());
     }).pipe(Effect.provide(Layer.mergeAll(NodeCrypto.layer, NodePath.layerPosix))),
   );
 
@@ -227,6 +267,29 @@ describe("Antigravity process environment", () => {
         extracted(path.join(directories.profile, "antigravity-acp", "tmp")).length,
       ).toBeGreaterThanOrEqual(260);
     }).pipe(Effect.provide(Layer.mergeAll(NodeCrypto.layer, NodePath.layerWin32))),
+  );
+
+  it.effect("leaves room for a Unix socket in a tool's subdirectory of TMPDIR", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const instanceId = ProviderInstanceId.make("antigravity");
+      const first = yield* resolveAntigravityInstanceDirectories(
+        "/home/a-twenty-char-person/.t3/userdata",
+        instanceId,
+      );
+      const second = yield* resolveAntigravityInstanceDirectories(
+        "/other/.t3/userdata",
+        instanceId,
+      );
+      expect(first.runtimeTemp).not.toBe(second.runtimeTemp);
+      const socket = path.join(
+        first.runtimeTemp,
+        "run-AbC123",
+        "app-backend-tmp-AbC123",
+        "backend-ipc-123456.sock",
+      );
+      expect(Buffer.byteLength(socket)).toBeLessThan(104);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeCrypto.layer, NodePath.layerPosix))),
   );
 });
 
@@ -853,6 +916,36 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       baseEnv: {},
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
   });
+
+  it.effect("serializes preparation of the same normalized profile", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const proceed = yield* Deferred.make<void>();
+      const first = preflightHelper(Deferred.await(proceed));
+      const second = preflightHelper(Effect.void);
+      const prepare = (directory: string, spawner: typeof first.spawner) =>
+        prepareAntigravityProfile({
+          profileDirectory: directory,
+          userHome: path.join(profileDirectory, "home"),
+          runtimeExecutablePath: "/fake/node",
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      const opening = yield* prepare(profileDirectory, first.spawner).pipe(Effect.forkChild);
+      yield* Deferred.await(first.started);
+      const waiting = yield* prepare(`${profileDirectory}/.`, second.spawner).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust(1);
+      expect(second.spawns.count).toBe(0);
+      yield* Deferred.succeed(proceed, undefined);
+      const [profile] = yield* Fiber.joinAll([opening, waiting]);
+      expect(second.spawns.count).toBe(1);
+      expect(
+        decodeJson(yield* fs.readFileString(path.join(profile!.acpDirectory, "settings.json"))),
+      ).toEqual({ auth: { type: "oauth-personal" } });
+    }),
+  );
 
   it.effect("allows a browser preflight that takes longer than five seconds", () =>
     Effect.gen(function* () {

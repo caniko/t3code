@@ -1,7 +1,7 @@
 # Secrets
 
-M3 Code can read credentials from a secret provider, so the credential stays in your password
-manager and M3 Code saves only a reference to it. Agents can also ask you for a secret in a
+M3 Code can read credentials from a secret provider without storing their values. It saves only
+a reference. Agents can also ask you for a secret in a
 private card instead of in the chat.
 
 The Secrets settings page is in preview and is not in every build yet. Secret requests from agents
@@ -9,9 +9,9 @@ work everywhere.
 
 ## Secret providers
 
-1Password is the supported provider. M3 Code reads secrets with the
-[1Password CLI](https://developer.1password.com/docs/cli/) (`op`), so `op` must be installed and
-signed in on the machine that runs the M3 Code server. When you use M3 Code on another machine or
+To use 1Password, install the
+[1Password CLI](https://developer.1password.com/docs/cli/) (`op`) and sign in on the machine that
+runs the M3 Code server. When you use M3 Code on another machine or
 from your phone, that is the remote machine, not the device in front of you.
 
 A desktop sign-in asks for approval on that machine, which a remote user cannot answer. On a remote
@@ -22,6 +22,11 @@ To add one, open **Settings → Secrets**, select **Add provider**, and enter a 
 1Password account: the shorthand, sign-in address (without `https://`), or ID that
 `op account list` shows. Secret providers belong to the environment you are connected to. Each
 environment keeps its own list.
+
+A file provider can read secrets from a directory, such as one managed by agenix. Add it under
+`secretProviders` in `settings.json` with `kind: "file"` and `config.root` set to the directory.
+Use a bare file name as the reference. M3 Code only reads regular files owned by the server user
+with no group or other permissions.
 
 ## Use a secret reference
 
@@ -63,3 +68,16 @@ The value never appears in the conversation. Most requests keep it from the agen
 passes it to the tool that needs it. When an agent has to run a command with the value, the card
 says so instead: the value goes into a private file that the agent's commands can read for about 24
 hours.
+
+## Store a secret in agenix
+
+An agenix card shows where a secret will go: the user, root module, or host; the secret name;
+whether it is wired to environment variables; and its expiry. If the card shows a verification
+URL, that address receives the value as a Bearer token before the secret is stored.
+
+When you save, M3 Code passes the value to the store command on standard input and keeps no copy.
+The agent sees only the stored path and commit. If the command fails, the card stays open so you
+can correct the value and retry, or decline.
+
+The default command is `canix secret store`. To override it, set `agenixSecretCommand` in
+`settings.json` to another argument list, or use an empty list to turn agenix cards off.

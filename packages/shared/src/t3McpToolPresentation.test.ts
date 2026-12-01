@@ -23,14 +23,21 @@ describe("resolveT3McpToolPresentation", () => {
         "t3code:",
         "mcp_t3-code_",
         "M3 Code ",
+        "Run mcp_t3-code_",
+        "Running ",
+        "T3 Code ",
         "t3-code · ",
       ]) {
         expect(resolveT3McpToolPresentation(`${prefix}${tool} completed`), tool).toEqual(
           presentation,
         );
       }
+      expect(resolveT3McpToolPresentation(`Run mcp_t3-code_${tool}?`), tool).toEqual(presentation);
       expect(resolveT3McpToolPresentation(`mcp__another-server__${tool}`), tool).toBeNull();
+      expect(resolveT3McpToolPresentation(`Run mcp__another-server__${tool}`), tool).toBeNull();
+      expect(resolveT3McpToolPresentation(`Run mcp_another_${tool}`), tool).toBeNull();
     }
+    expect(resolveT3McpToolPresentation("Run manage_task")).toBeNull();
   });
 
   it("matches OpenCode 2's per-thread server names, whose thread ids hold underscores", () => {

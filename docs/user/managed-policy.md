@@ -49,10 +49,14 @@ Use one of these per machine:
 | ------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
 | macOS   | Configuration profile for `com.t3tools.t3code`                                                       | `/Library/Application Support/T3Code/policy.json` |
 | Windows | Group Policy template, or a `Policy` JSON value (both under `HKLM\SOFTWARE\Policies\T3Tools\T3Code`) | `C:\Program Files\T3Code\policy.json`             |
-| Linux   |                                                                                                      | `/etc/t3code/policy.json`                         |
+| Linux   |                                                                                                      | `/etc/m3code/policy.json`                         |
 
 M3 Code does not merge sources. If a machine has both a native policy and a policy file, M3 Code
 refuses to start until you remove one.
+
+On Linux, M3 Code reads `/etc/t3code/policy.json` only if `/etc/m3code/policy.json` is absent.
+It refuses to start if the first file is unreadable or invalid. M3 Code accepts the `telemetry`
+limit for compatibility with T3 Code policies; it does not collect product analytics.
 
 **Policy file.** Copy the JSON to the path for the OS. Make it and its folder writable only by
 administrators.
@@ -297,7 +301,7 @@ own configuration, such as `~/.claude`, and which a user can also run outside M3
 those CLIs, use their own managed configuration, such as Claude Code's managed settings.
 
 On a managed Windows machine, the desktop app does not run a WSL environment. A M3 Code server a
-user starts inside WSL reads `/etc/t3code/policy.json` in that distro, not the Windows policy.
+user starts inside WSL reads the Linux policy in that distro, not the Windows policy.
 Deploy the policy file there too if your users run M3 Code in WSL.
 
 Without `remote`, M3 Code does not expose the server, but a user can still forward its local port

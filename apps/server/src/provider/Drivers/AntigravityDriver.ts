@@ -17,10 +17,11 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
-import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -39,10 +40,12 @@ import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {
+  antigravityAcpArgs,
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
+  fleetixPoolQuotaOrigin,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
@@ -50,9 +53,11 @@ import {
 } from "../antigravityAuthSupport.ts";
 import {
   antigravityModelOptions,
+  antigravityServesT3Code,
   antigravitySessionMode,
   antigravityThinkingConfig,
   makeAntigravityAcpRuntime,
+  OPEN_MODEL_ACCESS_RELEASE,
   type AntigravityAcpRuntimeInput,
 } from "../acp/AntigravityAcpSupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -160,7 +165,12 @@ export const AntigravityDriver: ProviderDriver<
       gcpLocation: settings.gcpLocation,
     };
     const authConfigIssue = antigravityAuthConfigIssue(auth);
-    const processEnvironment = yield* mergeProviderInstanceEnvironment(environment);
+    const hostEnvironment = yield* HostProcess.Environment;
+    const processEnvironment = yield* mergeProviderInstanceEnvironment(
+      environment,
+      hostEnvironment,
+    );
+    const trustedPoolProxyUrl = hostEnvironment.T3_ANTIGRAVITY_TRUSTED_POOL_PROXY_URL;
     const userHome = resolveAntigravityUserHome(
       yield* HostProcess.Platform,
       processEnvironment,
@@ -195,8 +205,43 @@ export const AntigravityDriver: ProviderDriver<
       ),
       Effect.orElseSucceed(() => undefined),
     );
+    const provePoolRoute = Effect.fn("AntigravityDriver.provePoolRoute")(
+      function* (spawn: Pick<AcpSessionRuntime.AcpSpawnInput, "command" | "args" | "env">) {
+        if (auth.authMethod !== "oauth-personal") return undefined;
+        const origin = fleetixPoolQuotaOrigin(spawn, trustedPoolProxyUrl);
+        if (origin === undefined) return undefined;
+        const resolved = yield* fileSystem.realPath(spawn.command);
+        const info = yield* fileSystem.stat(resolved);
+        if (info.type !== "File") return undefined;
+        const identity = [
+          auth.authMethod,
+          origin,
+          spawn.command,
+          resolved,
+          info.dev,
+          Option.getOrNull(info.ino),
+          info.size,
+          Option.getOrNull(info.mtime)?.getTime(),
+        ].join("\0");
+        return Hex.encode(yield* digest.digest(Digest.sha256, new TextEncoder().encode(identity)));
+      },
+      Effect.orElseSucceed(() => undefined),
+    );
+    const getFleetixPoolQuotaRoute = Effect.fn("AntigravityDriver.getFleetixPoolQuotaRoute")(
+      function* () {
+        if (!enabled || authConfigIssue !== null || trustedPoolProxyUrl === undefined) return;
+        const executable = yield* installation.resolve(settings.binaryPath, processEnvironment);
+        // Session-injected variables are MCP-only; the route comes from the instance environment.
+        return yield* provePoolRoute({
+          command: executable.executablePath,
+          args: antigravityAcpArgs(path.resolve(profileDirectory)),
+          env: processEnvironment,
+        });
+      },
+      Effect.orElseSucceed(() => undefined),
+    );
     for (const directory of [
-      directories.runtimeTemp,
+      directories.runtimeTempStore,
       path.join(profileDirectory, "antigravity-acp", "tmp"),
     ]) {
       const removeRetired = yield* retireAntigravityRuntimeTempDirs(directory).pipe(
@@ -255,7 +300,7 @@ export const AntigravityDriver: ProviderDriver<
         baseEnv: processEnvironment,
         auth,
         userHome,
-        tempDirectory: directories.runtimeTemp,
+        tempDirectory: directories.runtimeTempStore,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -295,6 +340,19 @@ export const AntigravityDriver: ProviderDriver<
               ),
             ),
       );
+      const { runtimeTemp: alias, runtimeTempStore: store } = directories;
+      // /tmp cleanup can remove the alias while the server is running. Never replace an occupant.
+      const useAlias =
+        alias !== store &&
+        (yield* fileSystem.symlink(store, alias).pipe(
+          Effect.as(true),
+          Effect.catch(() =>
+            fileSystem.readLink(alias).pipe(
+              Effect.map((target) => target === store),
+              Effect.orElseSucceed(() => false),
+            ),
+          ),
+        ));
       return {
         executable,
         spawn: buildAntigravityAcpSpawnInput({
@@ -303,7 +361,9 @@ export const AntigravityDriver: ProviderDriver<
           cwd,
           baseEnv,
           auth,
-          runtimeTempDirectory,
+          runtimeTempDirectory: useAlias
+            ? path.join(alias, path.basename(runtimeTempDirectory))
+            : runtimeTempDirectory,
         }),
       };
     });
@@ -311,7 +371,9 @@ export const AntigravityDriver: ProviderDriver<
     const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
       input: AntigravityAdapterV2RuntimeInput,
     ): Effect.fn.Return<
-      AcpSessionRuntime.AcpSessionRuntime["Service"],
+      AcpSessionRuntime.AcpSessionRuntime["Service"] & {
+        readonly fleetixPoolQuotaRoute: string | undefined;
+      },
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
@@ -324,9 +386,9 @@ export const AntigravityDriver: ProviderDriver<
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment },
       );
+      const fleetixPoolQuotaRoute = yield* provePoolRoute(spawn);
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
-        runtimeVersion: executable.version,
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
         spawn,
@@ -335,18 +397,20 @@ export const AntigravityDriver: ProviderDriver<
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         const version = (yield* runtime.initialize()).agentInfo?.version;
         const advisory = version ? yield* installation.compatibility(version) : undefined;
-        const refused =
-          version &&
-          brokenRuntimeError({
-            instanceId,
-            name: "Antigravity",
-            version,
-            advisory,
-            action:
-              executable.source === "managed"
-                ? "Update it in Antigravity setup"
-                : `Update the Antigravity executable at ${executable.executablePath}`,
-          });
+        const action =
+          executable.source === "managed"
+            ? "Update it in Antigravity setup"
+            : `Update the Antigravity executable at ${executable.executablePath}`;
+        const refused = !version
+          ? undefined
+          : (brokenRuntimeError({ instanceId, name: "Antigravity", version, advisory, action }) ??
+            (antigravityServesT3Code(version)
+              ? undefined
+              : new ProviderSetupError({
+                  instanceId,
+                  operation: "runtime",
+                  detail: `Antigravity ${version} only serves allowlisted editors, not T3 Code. ${action} to ${OPEN_MODEL_ACCESS_RELEASE.join(".")} or newer, then retry.`,
+                })));
         if (refused) {
           return yield* new AcpErrors.AcpTransportError({ detail: refused.detail, cause: refused });
         }
@@ -354,6 +418,7 @@ export const AntigravityDriver: ProviderDriver<
       });
       return {
         ...runtime,
+        fleetixPoolQuotaRoute,
         setMode: (modeId: string) =>
           runtime.getModeState.pipe(
             Effect.flatMap((modeState) =>
@@ -504,7 +569,7 @@ export const AntigravityDriver: ProviderDriver<
           return Deferred.succeed(event.acknowledge, undefined).pipe(Effect.asVoid);
         }
         if (event._tag === "ConfigOptionsUpdated") {
-          return provider.onConfigOptionsUpdated(event.configOptions);
+          return provider.onConfigOptionsUpdated(event.configOptions, { fromCatalogProbe: true });
         }
         return event._tag === "AvailableCommandsUpdated"
           ? provider.onAvailableCommands(event.availableCommands)
@@ -524,11 +589,7 @@ export const AntigravityDriver: ProviderDriver<
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
-      // A new sign-in may be another account; drop any in-flight quota read first.
-      onAuthenticated: (started, runtime) =>
-        Effect.suspend(() => provider.onSignedIn).pipe(
-          Effect.andThen(publishCatalog(started, runtime)),
-        ),
+      onAuthenticated: publishCatalog,
       onSignedOut: Effect.suspend(() => provider.onSignedOut),
       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
       codeLogin,
@@ -577,9 +638,10 @@ export const AntigravityDriver: ProviderDriver<
       profileDirectory,
       authMethod: auth.authMethod,
       baseEnv: processEnvironment,
-      resolveExecutable: installation
-        .resolve(settings.binaryPath, processEnvironment)
-        .pipe(Effect.map((executable) => executable.executablePath)),
+      resolveExecutable: installation.resolve(settings.binaryPath, processEnvironment).pipe(
+        Effect.map((executable) => executable.executablePath),
+        Effect.orElseSucceed(() => undefined),
+      ),
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
@@ -619,6 +681,11 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     const defaultModel = currentCatalog.pipe(Effect.map((catalog) => catalog?.defaultChatModel));
+    const discoverSkills = (cwd: string) =>
+      discoverAntigravitySkills({ cwd, userHome, profileDirectory }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
     const orchestrationAdapter = yield* makeAntigravityAdapterV2({
       instanceId,
       selfInvocation,
@@ -631,8 +698,11 @@ export const AntigravityDriver: ProviderDriver<
         ),
       ),
       profileDirectory,
-      onSessionStarted: (started, cwd) =>
-        provider.onSessionStarted(started, cwd).pipe(Effect.andThen(authFlow.onSignedInElsewhere)),
+      discoverSkills: (cwd) => discoverSkills(cwd).pipe(Effect.orElseSucceed(() => [])),
+      onSessionStarted: (started, cwd, session) =>
+        provider
+          .onSessionStarted(started, cwd, session)
+          .pipe(Effect.andThen(authFlow.onSignedInElsewhere)),
       onSessionEvent: (event, cwd) => {
         if (event._tag === "ConfigOptionsUpdated") {
           return provider.onConfigOptionsUpdated(event.configOptions);
@@ -712,6 +782,23 @@ export const AntigravityDriver: ProviderDriver<
             }),
       ),
     );
+    if (enabled && authConfigIssue === null) {
+      const savedTokenExists = (name: string) =>
+        fileSystem
+          .exists(path.join(profileDirectory, "antigravity-acp", name))
+          .pipe(Effect.orElseSucceed(() => false));
+      const signedIn =
+        !antigravityAuthUsesBrowser(auth.authMethod) ||
+        (yield* savedTokenExists("antigravity-oauth-token")) ||
+        (yield* savedTokenExists("acp_token.json"));
+      if (signedIn) {
+        // The cause can carry the agent's raw reply to a credential.
+        yield* refreshModels().pipe(
+          Effect.catch(() => Effect.logWarning("Antigravity could not load models at start.")),
+          Effect.forkScoped,
+        );
+      }
+    }
 
     return {
       instanceId,
@@ -724,9 +811,7 @@ export const AntigravityDriver: ProviderDriver<
       snapshotForCwd: (cwd) =>
         !enabled
           ? provider.snapshot.getSnapshot
-          : discoverAntigravitySkills({ cwd, userHome, profileDirectory }).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              Effect.provideService(Path.Path, path),
+          : discoverSkills(cwd).pipe(
               Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
               Effect.mapError(
                 (cause) =>
@@ -738,7 +823,7 @@ export const AntigravityDriver: ProviderDriver<
                   }),
               ),
             ),
-      orchestrationAdapter,
+      orchestrationAdapter: { ...orchestrationAdapter, getFleetixPoolQuotaRoute },
       textGeneration,
       auth: authFlow.controller,
       refreshModels,
