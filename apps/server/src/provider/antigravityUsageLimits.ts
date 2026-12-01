@@ -20,6 +20,8 @@ import {
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
 
+import { parseAntigravityDelayMs } from "./antigravityQuotaReset.ts";
+
 const SUMMARY_WINDOW_MINS = new Map([
   ["5h", 5 * 60],
   ["weekly", 7 * 24 * 60],
@@ -48,6 +50,9 @@ const CliUsageBucket = Schema.Struct({
   window: Schema.optional(Schema.String),
   remaining_fraction: Schema.optional(Schema.Number),
   reset_time: Schema.optional(Schema.String),
+  quotaResetTimeStamp: Schema.optional(Schema.String),
+  quotaResetDelay: Schema.optional(Schema.String),
+  retryDelay: Schema.optional(Schema.String),
   disabled: Schema.optional(Schema.Boolean),
 });
 
@@ -88,12 +93,18 @@ function parseResetTime(
   windowDurationMins: number | undefined,
   requestedAt: number,
 ): string | undefined {
-  if (!bucket.reset_time) return undefined;
-  const parsed = DateTime.make(bucket.reset_time);
+  const futureTime = (time: string | undefined) =>
+    time === undefined
+      ? Option.none()
+      : Option.filter(DateTime.make(time), (date) => DateTime.toEpochMillis(date) > requestedAt);
+  const delay =
+    parseAntigravityDelayMs(bucket.quotaResetDelay) ?? parseAntigravityDelayMs(bucket.retryDelay);
+  const parsed = futureTime(bucket.reset_time).pipe(
+    Option.orElse(() => futureTime(bucket.quotaResetTimeStamp)),
+    Option.orElse(() => (delay === undefined ? Option.none() : DateTime.make(requestedAt + delay))),
+  );
   if (Option.isNone(parsed)) return undefined;
   const epochMillis = DateTime.toEpochMillis(parsed.value);
-  // Untouched buckets can report Unix epoch (1970-01-01T00:00:00Z).
-  if (epochMillis <= 0) return undefined;
   // Untouched summary buckets can also report a rolling full-window reset.
   const untouched =
     bucket.remaining_fraction === 1 &&
@@ -183,7 +194,7 @@ function buildCliUsageEnvironment(input: {
     ...(input.authMethod === "oauth-personal"
       ? { SSH_CONNECTION: input.baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" }
       : {}),
-    AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
   };
 }
 
@@ -203,6 +214,9 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
   const acpDirectory = path.join(input.profileDirectory, "antigravity-acp");
+  const nativeToken = "antigravity-oauth-token";
+  const nativeTokenPath = path.join(acpDirectory, nativeToken);
+  const legacyTokenPath = path.join(acpDirectory, "acp_token.json");
 
   const read = Effect.gen(function* () {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
@@ -216,19 +230,16 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         message: "Sign in with Google to see Antigravity limits.",
       });
     }
-    if (input.authMethod === "oauth-personal") {
-      const hasSavedToken =
-        (yield* fs.exists(path.join(acpDirectory, "antigravity-oauth-token"))) ||
-        (yield* fs.exists(path.join(acpDirectory, "acp_token.json")));
-      if (!hasSavedToken) {
-        return makeUnavailableUsageLimits({
-          checkedAt,
-          reason: "unsupported",
-          message: "Sign in with Google to see Antigravity limits.",
-        });
-      }
+    const hasNativeToken = yield* fs.exists(nativeTokenPath);
+    const hasLegacyToken = yield* fs.exists(legacyTokenPath);
+    if (input.authMethod === "oauth-personal" && !hasNativeToken && !hasLegacyToken) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "Sign in with Google to see Antigravity limits.",
+      });
     }
-    const executablePath = input.resolveExecutable ? yield* input.resolveExecutable : undefined;
+    const executablePath = yield* input.resolveExecutable ?? Effect.undefined;
     if (!executablePath) {
       return makeUnavailableUsageLimits({
         checkedAt,
@@ -243,15 +254,20 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         const homeDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-usage-" });
         const geminiDir = path.join(homeDir, ".gemini");
         yield* fs.makeDirectory(geminiDir, { recursive: true, mode: 0o700 });
-        yield* Effect.tryPromise({
-          try: () =>
-            NodeFSP.symlink(
-              acpDirectory,
-              path.join(geminiDir, "antigravity-cli"),
-              platform === "win32" ? "junction" : "dir",
-            ),
-          catch: (cause) => new AntigravityUsageProbeError({ cause }),
-        });
+        const cliProfile = path.join(geminiDir, "antigravity-cli");
+        if (hasNativeToken && hasLegacyToken) {
+          // Don't let agy mistake a stale legacy grant for the active account.
+          yield* fs.makeDirectory(cliProfile, { mode: 0o700 });
+          const token = path.join(cliProfile, nativeToken);
+          yield* fs.copyFile(nativeTokenPath, token);
+          yield* fs.chmod(token, 0o600);
+        } else {
+          yield* Effect.tryPromise({
+            try: () =>
+              NodeFSP.symlink(acpDirectory, cliProfile, platform === "win32" ? "junction" : "dir"),
+            catch: (cause) => new AntigravityUsageProbeError({ cause }),
+          });
+        }
         const child = yield* spawner.spawn(
           ChildProcess.make(
             executablePath,

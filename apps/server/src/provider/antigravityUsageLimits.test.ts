@@ -19,11 +19,13 @@ const makeMockSpawner = (
     readonly stdout?: string;
     readonly stderr?: string;
     readonly exitCode?: number;
+    readonly check?: Effect.Effect<void>;
   },
 ) =>
   ChildProcessSpawner.make((command) =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
       const result = handler(command);
+      if (result.check) yield* result.check;
       const encode = (text: string | undefined) =>
         text ? Stream.make(new TextEncoder().encode(text)) : Stream.empty;
       return ChildProcessSpawner.makeHandle({
@@ -157,6 +159,50 @@ describe("parseAntigravityCliUsageOutput", () => {
       expect(windows).toHaveLength(4);
     }),
   );
+
+  it.effect(
+    "prefers future quota timestamps and falls back to Go-duration reset and retry delays",
+    () =>
+      Effect.gen(function* () {
+        const windows = yield* parseAntigravityCliUsageOutput(
+          JSON.stringify({
+            command: {
+              data: {
+                buckets: [
+                  {
+                    id: "absolute",
+                    quotaResetTimeStamp: "2026-11-25T10:52:00+00:00",
+                    quotaResetDelay: "2s",
+                    remaining_fraction: 0,
+                  },
+                  {
+                    id: "delay",
+                    reset_time: "2026-11-25T10:49:00Z",
+                    quotaResetDelay: "1m2.5s",
+                    remaining_fraction: 0,
+                  },
+                  {
+                    id: "retry",
+                    quotaResetTimeStamp: "invalid",
+                    quotaResetDelay: "0s",
+                    retryDelay: "100ns",
+                    remaining_fraction: 0,
+                  },
+                  { id: "invalid", quotaResetDelay: "junk2s", remaining_fraction: 0 },
+                ],
+              },
+            },
+          }),
+          Date.parse("2026-11-25T10:50:00Z"),
+        );
+        expect(windows.map(({ resetsAt }) => resetsAt)).toEqual([
+          "2026-11-25T10:52:00.000Z",
+          "2026-11-25T10:51:02.500Z",
+          "2026-11-25T10:50:00.001Z",
+          undefined,
+        ]);
+      }),
+  );
 });
 
 describe("makeAntigravityUsageProbe", () => {
@@ -215,7 +261,7 @@ describe("makeAntigravityUsageProbe", () => {
     }).pipe(Effect.scoped, Effect.provide(TestFsLayer)),
   );
 
-  it.effect("spawns agy --print /usage --output-format json and returns parsed windows", () =>
+  it.effect("spawns agy /usage with the native credential instead of a stale legacy grant", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -224,7 +270,9 @@ describe("makeAntigravityUsageProbe", () => {
       });
       const acpDir = path.join(profileDirectory, "antigravity-acp");
       yield* fs.makeDirectory(acpDir, { recursive: true });
-      yield* fs.writeFileString(path.join(acpDir, "antigravity-oauth-token"), "{}");
+      yield* fs.writeFileString(path.join(acpDir, "antigravity-oauth-token"), "native fixture");
+      const legacy = path.join(acpDir, "acp_token.json");
+      yield* fs.writeFileString(legacy, "legacy fixture");
 
       let capturedCommand: ChildProcess.Command | undefined;
       const { probe } = yield* makeAntigravityUsageProbe({
@@ -237,12 +285,31 @@ describe("makeAntigravityUsageProbe", () => {
           ChildProcessSpawner.ChildProcessSpawner,
           makeMockSpawner((command) => {
             capturedCommand = command;
-            return { stdout: SAMPLE_CLI_OUTPUT, exitCode: 0 };
+            if (command._tag !== "StandardCommand") throw new Error("Expected agy command");
+            expect(command.args.slice(0, 4)).toEqual([
+              "--print",
+              "/usage",
+              "--output-format",
+              "json",
+            ]);
+            expect(command.options.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
+            const cliProfile = path.join(String(command.options.cwd), ".gemini", "antigravity-cli");
+            return {
+              stdout: SAMPLE_CLI_OUTPUT,
+              exitCode: 0,
+              check: Effect.gen(function* () {
+                expect(
+                  yield* fs.readFileString(path.join(cliProfile, "antigravity-oauth-token")),
+                ).toBe("native fixture");
+                expect(yield* fs.exists(path.join(cliProfile, "acp_token.json"))).toBe(false);
+              }).pipe(Effect.orDie),
+            };
           }),
         ),
       );
       const result = yield* probe;
       expect(capturedCommand).toBeDefined();
+      expect(yield* fs.readFileString(legacy)).toBe("legacy fixture");
       expect(result.unavailable).toBeUndefined();
       expect(result.windows.map((window) => window.id)).toEqual([
         "3p-5h",

@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FiberHandle from "effect/FiberHandle";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -586,11 +587,93 @@ export const AntigravityDriver: ProviderDriver<
       yield* runtime.drainEvents;
     }, Effect.scoped);
 
+    const acpDirectory = path.join(profileDirectory, "antigravity-acp");
+    const nativeTokenPath = path.join(acpDirectory, "antigravity-oauth-token");
+    const legacyTokenPath = path.join(acpDirectory, "acp_token.json");
+    const hashGrant = (material: string) =>
+      digest
+        .digest(Digest.sha256, new TextEncoder().encode(material))
+        .pipe(
+          Effect.map((bytes) =>
+            Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(""),
+          ),
+        );
+    // Fingerprint only the stable refresh grant so agy's own access-token rewrites never trigger a probe reload.
+    const readSavedCredentialGrant = Effect.gen(function* () {
+      const readOptional = (filePath: string) =>
+        fileSystem.exists(filePath).pipe(
+          Effect.flatMap((exists) =>
+            exists
+              ? fileSystem
+                  .readFileString(filePath)
+                  .pipe(Effect.orElseSucceed((): string | undefined => ""))
+              : Effect.succeed(undefined),
+          ),
+          Effect.orElseSucceed((): string | undefined => undefined),
+        );
+      const nativeText = yield* readOptional(nativeTokenPath);
+      if (nativeText !== undefined) {
+        try {
+          const parsed = JSON.parse(nativeText) as {
+            auth_method?: unknown;
+            token?: { refresh_token?: unknown };
+          };
+          if (typeof parsed.token?.refresh_token === "string" && parsed.token.refresh_token) {
+            const method = typeof parsed.auth_method === "string" ? parsed.auth_method : "";
+            return yield* hashGrant(`native\0${method}\0${parsed.token.refresh_token}`);
+          }
+        } catch {
+          // Keep synthetic/non-JSON fixtures treated as present.
+        }
+        return yield* hashGrant("native\0present");
+      }
+      const legacyText = yield* readOptional(legacyTokenPath);
+      if (legacyText !== undefined) {
+        try {
+          const parsed = JSON.parse(legacyText) as {
+            client_id?: unknown;
+            refresh_token?: unknown;
+            project_id?: unknown;
+          };
+          if (typeof parsed.refresh_token === "string" && parsed.refresh_token) {
+            const client = typeof parsed.client_id === "string" ? parsed.client_id : "";
+            const project = typeof parsed.project_id === "string" ? parsed.project_id : "";
+            return yield* hashGrant(`legacy\0${client}\0${parsed.refresh_token}\0${project}`);
+          }
+        } catch {
+          // Keep synthetic/non-JSON fixtures treated as present.
+        }
+        return yield* hashGrant("legacy\0present");
+      }
+      return undefined;
+    });
+    const credentialRefresh = yield* FiberHandle.make();
+    let observedGrant: string | undefined;
+    let driverReady = false;
+
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
-      onAuthenticated: publishCatalog,
-      onSignedOut: Effect.suspend(() => provider.onSignedOut),
+      // A new sign-in may be another account; drop any in-flight quota read first.
+      onAuthenticated: (started, runtime) =>
+        readSavedCredentialGrant.pipe(
+          Effect.tap((grant) =>
+            Effect.sync(() => {
+              observedGrant = grant;
+            }),
+          ),
+          Effect.andThen(Effect.suspend(() => provider.onSignedIn)),
+          Effect.andThen(publishCatalog(started, runtime)),
+        ),
+      onSignedOut: fileSystem.remove(legacyTokenPath, { force: true }).pipe(
+        Effect.ignore,
+        Effect.andThen(
+          Effect.sync(() => {
+            observedGrant = undefined;
+          }),
+        ),
+        Effect.andThen(Effect.suspend(() => provider.onSignedOut)),
+      ),
       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
       codeLogin,
     });
@@ -618,6 +701,31 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
+      if (driverReady && enabled && antigravityAuthUsesBrowser(auth.authMethod)) {
+        const nextGrant = yield* readSavedCredentialGrant;
+        if (nextGrant !== observedGrant) {
+          const previous = observedGrant;
+          observedGrant = nextGrant;
+          if (nextGrant === undefined) {
+            if (previous !== undefined) {
+              yield* FiberHandle.clear(credentialRefresh);
+              yield* provider.onSignedOut;
+            }
+          } else {
+            yield* FiberHandle.clear(credentialRefresh);
+            yield* provider.invalidateUsage;
+            yield* FiberHandle.run(
+              credentialRefresh,
+              refreshModels().pipe(
+                Effect.catch(() =>
+                  Effect.logWarning("Antigravity could not reload models after credential change."),
+                ),
+              ),
+              { startImmediately: false },
+            );
+          }
+        }
+      }
       return {
         protocolVersion: 1,
         agentCapabilities: {
@@ -783,21 +891,21 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     if (enabled && authConfigIssue === null) {
-      const savedTokenExists = (name: string) =>
-        fileSystem
-          .exists(path.join(profileDirectory, "antigravity-acp", name))
-          .pipe(Effect.orElseSucceed(() => false));
-      const signedIn =
-        !antigravityAuthUsesBrowser(auth.authMethod) ||
-        (yield* savedTokenExists("antigravity-oauth-token")) ||
-        (yield* savedTokenExists("acp_token.json"));
+      observedGrant = yield* readSavedCredentialGrant;
+      driverReady = true;
+      const signedIn = !antigravityAuthUsesBrowser(auth.authMethod) || observedGrant !== undefined;
       if (signedIn) {
         // The cause can carry the agent's raw reply to a credential.
-        yield* refreshModels().pipe(
-          Effect.catch(() => Effect.logWarning("Antigravity could not load models at start.")),
-          Effect.forkScoped,
+        yield* FiberHandle.run(
+          credentialRefresh,
+          refreshModels().pipe(
+            Effect.catch(() => Effect.logWarning("Antigravity could not load models at start.")),
+          ),
+          { onlyIfMissing: true, startImmediately: false },
         );
       }
+    } else {
+      driverReady = true;
     }
 
     return {

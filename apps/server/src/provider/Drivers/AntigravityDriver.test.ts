@@ -20,6 +20,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -79,6 +80,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     readonly beforeAcquire?: Effect.Effect<void>;
     /** Leaves a Google sign-in agy saved in the profile before the driver starts. */
     readonly savedSignIn?: "acp_token.json" | "antigravity-oauth-token";
+    readonly usageOutput?: string;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -89,6 +91,11 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const baseEnv = yield* HostProcess.Environment;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-driver-" });
   const instanceId = ProviderInstanceId.make(path.basename(root));
+  const { usageOutput } = options;
+  const usageOutputPath = path.join(root, "usage.json");
+  if (usageOutput !== undefined) {
+    yield* fs.writeFileString(usageOutputPath, usageOutput);
+  }
   const mockAgentPath = yield* path.fromFileUrl(
     new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
   );
@@ -125,6 +132,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       executablePath,
       [
         "#!/bin/sh",
+        ...(usageOutput !== undefined
+          ? [`if [ "$1" = --print ]; then exec cat ${shellQuote(usageOutputPath)}; fi`]
+          : []),
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
           : []),
@@ -317,6 +327,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     fs,
     path,
     profileDirectory,
+    usageOutputPath,
     directories,
     instancePath,
     first,
@@ -1132,6 +1143,111 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         );
         expect(levelOf(yield* h.instance.snapshot.getSnapshot, "gemini-test-low")).toBe("high");
         yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "reloads models on external credential appearance or switch without re-spawning on access-token updates",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const acpDir = h.path.join(h.profileDirectory, "antigravity-acp");
+        const nativePath = h.path.join(acpDir, "antigravity-oauth-token");
+        yield* h.fs.makeDirectory(acpDir, { recursive: true });
+        const changes = yield* Stream.toPull(h.instance.snapshot.streamChanges);
+        expect(h.launches).toHaveLength(0);
+
+        // External installer writes antigravity-oauth-token after startup.
+        yield* h.fs.writeFileString(
+          nativePath,
+          JSON.stringify({
+            auth_method: "consumer",
+            token: { token_type: "Bearer", refresh_token: "grant-1" },
+          }),
+        );
+        yield* h.instance.snapshot.refresh;
+        let snapshot = yield* h.instance.snapshot.getSnapshot;
+        while (snapshot.models.length === 0) snapshot = (yield* changes).at(-1)!;
+        expect(snapshot.auth.status).toBe("authenticated");
+        expect(h.acquisitions).toHaveLength(1);
+
+        // agy rewriting its cached access_token for the same grant does not re-spawn.
+        yield* h.fs.writeFileString(
+          nativePath,
+          JSON.stringify({
+            auth_method: "consumer",
+            token: {
+              token_type: "Bearer",
+              refresh_token: "grant-1",
+              access_token: "fresh-access",
+            },
+          }),
+        );
+        yield* h.instance.snapshot.refresh;
+        expect(h.acquisitions).toHaveLength(1);
+
+        // Switching to a new refresh_token reloads models.
+        const secondStart = yield* Deferred.make<void>();
+        h.controls.beforeAcquire = Deferred.succeed(secondStart, undefined).pipe(Effect.asVoid);
+        yield* h.fs.writeFileString(
+          nativePath,
+          JSON.stringify({
+            auth_method: "consumer",
+            token: { token_type: "Bearer", refresh_token: "grant-2" },
+          }),
+        );
+        yield* h.instance.snapshot.refresh;
+        yield* Deferred.await(secondStart);
+        expect(h.acquisitions).toHaveLength(2);
+        // Let the second refresh finish publishing before removing the credential.
+        yield* changes;
+
+        // Removing the credential externally clears authentication state.
+        yield* h.fs.remove(nativePath);
+        yield* h.instance.snapshot.refresh;
+        const signedOut = yield* h.instance.snapshot.getSnapshot;
+        expect(signedOut.auth.status).toBe("unauthenticated");
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "drops the old quota when a replacement OAuth grant's usage probe fails",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          savedSignIn: "antigravity-oauth-token",
+          usageOutput: JSON.stringify({
+            command: {
+              data: {
+                buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.25 }],
+              },
+            },
+          }),
+        });
+        const { snapshot } = h.instance;
+        const awaitSnapshot = (matches: (snapshot: ServerProvider) => boolean) =>
+          snapshot.streamChanges.pipe(Stream.filter(matches), Stream.runHead);
+        const oldLimits = yield* awaitSnapshot(
+          (status) => status.usageLimits?.windows[0]?.usedPercent === 75,
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* snapshot.refresh;
+        yield* Fiber.join(oldLimits);
+
+        yield* h.fs.remove(h.usageOutputPath);
+        yield* h.fs.writeFileString(
+          h.path.join(h.profileDirectory, "antigravity-acp", "antigravity-oauth-token"),
+          JSON.stringify({
+            auth_method: "consumer",
+            token: { token_type: "Bearer", refresh_token: "replacement-grant" },
+          }),
+        );
+        const failedProbe = yield* awaitSnapshot(
+          (status) => status.usageLimits?.unavailable?.reason === "probeFailed",
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* snapshot.refresh;
+        expect((yield* snapshot.getSnapshot).usageLimits?.windows ?? []).toEqual([]);
+        yield* Fiber.join(failedProbe);
       }),
   );
 });
