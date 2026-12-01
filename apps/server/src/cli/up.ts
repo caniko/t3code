@@ -18,6 +18,7 @@ import { compareExactServiceVersions } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import {
   connectSubcommands,
@@ -537,6 +538,19 @@ const setupJson = (setup: Setup) =>
     2,
   );
 
+const managedStatusJson = (runningServer: { pid: number; origin: string } | null) =>
+  JSON.stringify(
+    {
+      service: {
+        managedExternally: true,
+        statusCommand: CliService.managedServiceStatusCommand,
+      },
+      runningServer,
+    },
+    null,
+    2,
+  );
+
 export const statusCommand = Command.make("status", {
   ...projectLocationFlags,
   json: Flag.Boolean("json").pipe(
@@ -554,6 +568,22 @@ export const statusCommand = Command.make("status", {
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
         quietLogs: flags.json,
       });
+      if (yield* CliService.isLinuxIntegrationDisabled) {
+        const runningServer = Option.match(
+          yield* readLiveServerRuntimeState(config.serverRuntimeStatePath),
+          {
+            onNone: () => null,
+            onSome: ({ pid, origin }) => ({ pid, origin }),
+          },
+        );
+        if (flags.json) return yield* Console.log(managedStatusJson(runningServer));
+        return yield* Console.log(
+          `${CliService.managedServiceStatusMessage}\n` +
+            (runningServer === null
+              ? `No live M3 Code server found for ${config.baseDir}.`
+              : `M3 Code server running at ${runningServer.origin} (PID ${runningServer.pid}).`),
+        );
+      }
       // Only what readSetup reads: no database, unlike the T3 Connect commands.
       const setup = yield* readSetup().pipe(
         Effect.provide(

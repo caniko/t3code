@@ -26,6 +26,9 @@ export const isLinuxIntegrationDisabled = HostProcess.Environment.pipe(
   }),
 );
 
+export const managedServiceStatusCommand = "systemctl --user status m3code.service";
+export const managedServiceStatusMessage = `M3 Code boot service is managed externally. Run \`${managedServiceStatusCommand}\`.`;
+
 export const requireUnmanagedService = Effect.gen(function* () {
   if (yield* isLinuxIntegrationDisabled) {
     return yield* new CliError.UserError({
@@ -370,29 +373,34 @@ const serviceUninstallCommand = Command.make("uninstall", projectLocationFlags).
 
 const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
   Command.withDescription("Show whether the M3 Code background service is installed."),
-  Command.withHandler((flags) =>
-    runServiceCommand(
-      flags,
-      Effect.gen(function* () {
-        const service = yield* BootService.BootService;
-        const path = yield* Path.Path;
-        const status = yield* service.status;
-        const protection =
-          status.installed && (yield* HostProcess.Platform) === "linux"
-            ? yield* ServiceProtection.readProtection(path.dirname(status.unitPath)).pipe(
-                Effect.provide(ProcessRunner.layer),
-              )
-            : undefined;
-        const commands = {
-          install: yield* resolveHostCliHint("service install", flags.baseDir),
-          restart: yield* resolveHostCliHint("service restart", flags.baseDir),
-          update: yield* resolveHostCliHint("update", flags.baseDir, [
-            status.installedVersion ?? packageJson.version,
-          ]),
-        };
-        yield* Console.log(formatServiceStatus(status, packageJson.version, commands, protection));
-      }),
-    ),
+  Command.withHandler(
+    Effect.fn("cli.service.status")(function* (flags) {
+      if (yield* isLinuxIntegrationDisabled) return yield* Console.log(managedServiceStatusMessage);
+      yield* runServiceCommand(
+        flags,
+        Effect.gen(function* () {
+          const service = yield* BootService.BootService;
+          const path = yield* Path.Path;
+          const status = yield* service.status;
+          const protection =
+            status.installed && (yield* HostProcess.Platform) === "linux"
+              ? yield* ServiceProtection.readProtection(path.dirname(status.unitPath)).pipe(
+                  Effect.provide(ProcessRunner.layer),
+                )
+              : undefined;
+          const commands = {
+            install: yield* resolveHostCliHint("service install", flags.baseDir),
+            restart: yield* resolveHostCliHint("service restart", flags.baseDir),
+            update: yield* resolveHostCliHint("update", flags.baseDir, [
+              status.installedVersion ?? packageJson.version,
+            ]),
+          };
+          yield* Console.log(
+            formatServiceStatus(status, packageJson.version, commands, protection),
+          );
+        }),
+      );
+    }),
   ),
 );
 

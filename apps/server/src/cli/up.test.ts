@@ -17,6 +17,10 @@ import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
+import {
+  makePersistedServerRuntimeState,
+  persistServerRuntimeState,
+} from "../serverRuntimeState.ts";
 import { upsertServiceEnv } from "./service.ts";
 import { connectEnabled, planRoutes, statusCommand, upCommand } from "./up.ts";
 
@@ -155,6 +159,56 @@ const answering = (text: string) =>
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))("t3 up", (it) => {
   afterEach(() => vi.restoreAllMocks());
+
+  it.effect.each([{ json: false }, { json: true }])(
+    "reports managed service and live server without loading the T3 service backend (json=$json)",
+    ({ json }) =>
+      Effect.gen(function* () {
+        const backend = vi.spyOn(BootService, "layer");
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "m3-managed-status-" });
+        const state = yield* makePersistedServerRuntimeState({
+          config: {
+            host: undefined,
+            devUrl: undefined,
+            mtlsEnabled: false,
+            privateNetworkOnly: false,
+          },
+          port: 4321,
+        });
+        yield* fs.makeDirectory(`${baseDir}/userdata`);
+        yield* persistServerRuntimeState({
+          path: `${baseDir}/userdata/server-runtime.json`,
+          state,
+        });
+
+        const env = { T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION: "1" };
+        const args = ["--base-dir", baseDir, ...(json ? ["--json"] : [])];
+        const lines = yield* Command.runWith(statusCommand, { version: packageJson.version })(
+          args,
+        ).pipe(
+          Effect.andThen(TestConsole.logLines),
+          Effect.provideService(HostProcess.Environment, env),
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+        expect(backend).not.toHaveBeenCalled();
+        const output = lines.join("\n");
+        const command = "systemctl --user status m3code.service";
+        expect(output).toContain(command);
+        expect(output).toContain(state.origin);
+        if (json) {
+          expect(JSON.parse(output)).toMatchObject({
+            service: { managedExternally: true, statusCommand: command },
+            runningServer: { pid: state.pid, origin: state.origin },
+          });
+        }
+      }),
+  );
 
   it.effect.each<{
     readonly label: string;

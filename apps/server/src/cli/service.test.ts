@@ -61,6 +61,23 @@ function makeTestService(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands", (it) => {
+  it.effect("reports managed service status without loading the T3 service backend", () =>
+    Effect.gen(function* () {
+      const backend = vi.spyOn(BootService, "layer");
+      const lines = yield* Command.runWith(serviceCommand, { version: packageJson.version })([
+        "status",
+      ]).pipe(
+        Effect.andThen(TestConsole.logLines),
+        Effect.provideService(HostProcess.Environment, {
+          T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION: "1",
+        }),
+        Effect.provide(Layer.fresh(TestConsole.layer)),
+      );
+      expect(backend).not.toHaveBeenCalled();
+      expect(lines.join("\n")).toContain("systemctl --user status m3code.service");
+    }),
+  );
+
   it.effect.each([
     { args: ["install"] },
     { args: ["uninstall"] },
