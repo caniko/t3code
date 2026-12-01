@@ -2998,6 +2998,7 @@ function fjDiscoveryLayer(options: {
   readonly accounts: Readonly<Record<string, string>>;
   readonly probed: string[];
   readonly timedOut?: ReadonlySet<string>;
+  readonly remoteUrl?: string;
 }) {
   return Layer.mergeAll(
     Layer.mock(ForgejoCli.ForgejoCli)({
@@ -3017,7 +3018,11 @@ function fjDiscoveryLayer(options: {
       process: {
         run: (input) => {
           if (input.command === "git")
-            return Effect.succeed(processOutput("", { exitCode: ChildProcessSpawner.ExitCode(1) }));
+            return Effect.succeed(
+              options.remoteUrl
+                ? processOutput(options.remoteUrl)
+                : processOutput("", { exitCode: ChildProcessSpawner.ExitCode(1) }),
+            );
           assert.strictEqual(input.command, "fj");
           if (input.args[0] === "version") return Effect.succeed(processOutput("fj 0.10.0"));
           if (input.args[0] === "auth") return Effect.succeed(processOutput(""));
@@ -3085,6 +3090,32 @@ it.effect("discovers an authenticated fj login after an unreachable one", () => 
     ),
   );
 });
+
+it.effect("does not use a secondary fj login's auth status for the repository login", () =>
+  Effect.gen(function* () {
+    const spec = yield* ForgejoSourceControlProvider.makeDiscovery;
+    if (spec.type !== "managed-cli") return yield* Effect.die("Expected managed fj discovery.");
+    const { auth } = yield* spec.probe("/repo");
+    assert.strictEqual(auth.status, "unauthenticated");
+    assert.deepStrictEqual(auth.accounts, [
+      { host: "repo.example", account: "rejected", active: true, authenticated: false },
+      { host: "other.example", account: "valid", active: false, authenticated: true },
+    ]);
+  }).pipe(
+    Effect.provide(
+      fjDiscoveryLayer({
+        remoteUrl: "https://repo.example/team/project.git",
+        logins: [
+          { name: "repo", url: "https://repo.example", user: "rejected", default: false },
+          { name: "other", url: "https://other.example", user: "valid", default: true },
+        ],
+        authenticated: new Set(["https://other.example"]),
+        accounts: { "https://other.example": "valid" },
+        probed: [],
+      }),
+    ),
+  ),
+);
 
 it.effect("keeps every fj login listed when the selected one cannot be verified", () =>
   Effect.gen(function* () {

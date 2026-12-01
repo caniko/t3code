@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -35,6 +36,7 @@ const machine = (
   files: Readonly<Record<string, string>>,
   commands: Readonly<Record<string, Result>>,
   registry: RegistryAnswer,
+  links: Readonly<Record<string, string>> = {},
 ) =>
   Layer.mergeAll(
     Layer.succeed(
@@ -48,7 +50,18 @@ const machine = (
     ),
     FileSystem.layerNoop({
       exists: (path) => Effect.succeed(path in files),
-      readFileString: (path) => Effect.succeed(files[path] ?? ""),
+      readFileString: (path) =>
+        files[path] === undefined
+          ? Effect.fail(
+              PlatformError.systemError({ _tag: "NotFound", module: "test", method: "readFile" }),
+            )
+          : Effect.succeed(files[path]),
+      readLink: (path) =>
+        links[path] === undefined
+          ? Effect.fail(
+              PlatformError.systemError({ _tag: "NotFound", module: "test", method: "readLink" }),
+            )
+          : Effect.succeed(links[path]),
     }),
     Layer.succeed(
       ChildProcessSpawner.ChildProcessSpawner,
@@ -112,6 +125,60 @@ const read = (
   );
 
 describe("readManagedPolicy", () => {
+  const primary = "/etc/m3code/policy.json";
+  const legacy = "/etc/t3code/policy.json";
+  const canix = { schemaVersion: 1, organization: "Canix", limits: { telemetry: false } } as const;
+
+  it.effect("prefers the M3 Code policy on Linux and accepts the legacy telemetry limit", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(yield* readManagedPolicy("linux"), { source: primary, document: canix });
+    }).pipe(
+      Effect.provide(machine({ [primary]: JSON.stringify(canix), [legacy]: policy }, {}, {})),
+    ),
+  );
+
+  it.effect("falls back to the T3 Code policy only when the M3 Code policy is missing", () =>
+    Effect.gen(function* () {
+      assert.equal(yield* read("linux", { [legacy]: policy }), legacy);
+      assert.isUndefined(yield* read("linux", {}));
+    }),
+  );
+
+  it.effect("does not fall back when the M3 Code policy is invalid or unreadable", () =>
+    Effect.gen(function* () {
+      assert.include(
+        yield* read("linux", { [primary]: "{", [legacy]: policy }),
+        "does not match the policy schema",
+      );
+      const unreadable = readManagedPolicy("linux").pipe(
+        Effect.provide(
+          Layer.merge(
+            machine({}, {}, {}),
+            FileSystem.layerNoop({
+              readFileString: (path) =>
+                path === primary
+                  ? Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "PermissionDenied",
+                        module: "test",
+                        method: "readFile",
+                      }),
+                    )
+                  : Effect.succeed(policy),
+            }),
+          ),
+        ),
+        Effect.flip,
+      );
+      assert.equal((yield* unreadable).path, primary);
+      const dangling = yield* readManagedPolicy("linux").pipe(
+        Effect.provide(machine({ [legacy]: policy }, {}, {}, { [primary]: "/missing" })),
+        Effect.flip,
+      );
+      assert.equal(dangling.path, primary);
+    }),
+  );
+
   it.effect("reads a macOS configuration profile, and refuses one beside a policy file", () =>
     Effect.gen(function* () {
       const plutil = { "/usr/bin/plutil": { stdout: policy, exitCode: 0 } };

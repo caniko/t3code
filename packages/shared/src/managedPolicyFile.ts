@@ -32,9 +32,13 @@ export class ManagedPolicyFileError extends Schema.TaggedError<ManagedPolicyFile
   }
 }
 
+const LEGACY_LINUX_POLICY_PATH = "/etc/t3code/policy.json";
+
 /** The system path an administrator deploys the policy to on `platform`. */
 export function managedPolicyPath(platform: NodeJS.Platform): string {
   switch (platform) {
+    case "linux":
+      return "/etc/m3code/policy.json";
     case "darwin":
       return "/Library/Application Support/T3Code/policy.json";
     case "win32":
@@ -42,7 +46,7 @@ export function managedPolicyPath(platform: NodeJS.Platform): string {
       // %ProgramFiles%, which a user can point somewhere they write.
       return "C:\\Program Files\\T3Code\\policy.json";
     default:
-      return "/etc/t3code/policy.json";
+      return LEGACY_LINUX_POLICY_PATH;
   }
 }
 
@@ -92,6 +96,26 @@ export const readManagedPolicyFile = Effect.fn("readManagedPolicyFile")(function
       ),
     );
   return yield* decodeDocument(path, raw);
+});
+
+const readLinuxPolicy = Effect.fnUntraced(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  for (const path of [managedPolicyPath("linux"), LEGACY_LINUX_POLICY_PATH]) {
+    const raw = yield* fs.readFileString(path).pipe(
+      Effect.catchReason("PlatformError", "NotFound", (cause) =>
+        // A dangling symlink is a broken policy, not permission to read the next source.
+        fs.readLink(path).pipe(
+          Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+          Effect.flatMap((link) => (link === undefined ? Effect.undefined : Effect.fail(cause))),
+        ),
+      ),
+      Effect.mapError(
+        (cause) => new ManagedPolicyFileError({ path, reason: "the file cannot be read", cause }),
+      ),
+    );
+    if (raw !== undefined) return { source: path, document: yield* decodeDocument(path, raw) };
+  }
+  return undefined;
 });
 
 /** Where a configuration profile's managed preferences land on macOS. */
@@ -588,6 +612,7 @@ export const readManagedPolicy = Effect.fn("readManagedPolicy")(function* (
   platform: NodeJS.Platform,
   knownDrivers: ReadonlyArray<string> = [],
 ) {
+  if (platform === "linux") return yield* readLinuxPolicy();
   const filePath = managedPolicyPath(platform);
   const [platformPolicy, file] = yield* Effect.all([
     readPlatformPolicy(platform, knownDrivers),

@@ -96,7 +96,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))((it) => {
     }),
   );
 
-  it.effect("check reads a ~/ policy file from the home directory", () =>
+  it.effect("check reads a ~/ policy file and accepts legacy telemetry limits", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -104,7 +104,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))((it) => {
       const file = path.join(home, "policy.json");
       yield* fs.writeFileString(
         file,
-        JSON.stringify({ schemaVersion: 1, organization: "Tilde Corp" }),
+        '{"schemaVersion":1,"organization":"Canix","limits":{"telemetry":false}}',
       );
 
       yield* Command.runWith(cli, { version: "0.0.0" })(["policy", "check", "~/policy.json"]).pipe(
@@ -112,7 +112,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))((it) => {
         Effect.provide(NetService.layer),
       );
 
-      assert.include((yield* TestConsole.logLines).join("\n"), `Managed by Tilde Corp (${file}`);
+      const output = (yield* TestConsole.logLines).join("\n");
+      assert.include(output, `Managed by Canix (${file}`);
+      assert.include(output, '"telemetry": false');
     }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
   );
 });

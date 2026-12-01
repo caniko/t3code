@@ -206,7 +206,7 @@ export const makeDiscovery = Effect.gen(function* () {
             status: "unknown",
             detail: "Could not read fj authentication storage. Authenticate again with fj.",
           })
-        : authenticated.some((entry) => entry)
+        : authenticated[primaryIndex]
           ? {
               ...providerAuth({
                 status: "authenticated",
