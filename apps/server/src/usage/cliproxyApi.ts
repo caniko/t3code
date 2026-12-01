@@ -1,4 +1,5 @@
 import {
+  NonNegativeInt,
   ProviderDriverKind,
   UsageLimitSourceError,
   type ProviderConsumeResetCreditResult,
@@ -12,7 +13,13 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientError,
+  HttpClientRequest,
+  HttpClientResponse,
+} from "effect/http";
 
 import {
   GROK_USAGE_URL,
@@ -28,6 +35,68 @@ import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageL
 export interface CliproxyHub {
   readonly url: UsageLimitSourceConfig["url"];
   readonly managementKey: string;
+}
+
+const ProxyLaneSchema = Schema.Literals(["google", "claude", "codex", "go"]);
+export type ProxyLane = typeof ProxyLaneSchema.Type;
+
+export const ModelEligibility = Schema.Struct({
+  lane: ProxyLaneSchema,
+  model: Schema.String,
+  eligible_accounts: NonNegativeInt,
+  supported_accounts: NonNegativeInt,
+  available_capacity_units: Schema.Finite,
+  total_capacity_units: Schema.Finite,
+  verified_next_reset_at: Schema.NullOr(Schema.String),
+  best_effort_next_reset_at: Schema.NullOr(Schema.String),
+  blocking_reasons: Schema.Array(Schema.String),
+});
+export type ModelEligibility = typeof ModelEligibility.Type;
+const decodeModelEligibility = Schema.decodeUnknownEffect(ModelEligibility);
+
+export function resolveProxyLaneAndModel(
+  driver: ProviderDriverKind,
+  model: string | null,
+): { readonly lane: ProxyLane; readonly model: string } | null {
+  const trimmed = model?.trim();
+  if (!trimmed || trimmed === "default") return null;
+  const wire = (lane: ProxyLane, name: string, prefix = "") => {
+    const value = lane === "claude" ? name.replace(/\[1m\]$/i, "") : name;
+    const trimmedValue = value.trim();
+    return trimmedValue && trimmedValue !== "default"
+      ? { lane, model: prefix + trimmedValue }
+      : null;
+  };
+  switch (driver) {
+    case "antigravity":
+      return wire("google", trimmed.replace(/^(?:google|antigravity)\//, ""));
+    case "claudeAgent":
+      return wire("claude", trimmed.replace(/^anthropic\//, ""));
+    case "codex":
+      return wire("codex", trimmed.replace(/^openai\//, ""));
+    case "opencode": {
+      const slash = trimmed.indexOf("/");
+      if (slash < 0) return wire("go", trimmed);
+      const rest = trimmed.slice(slash + 1);
+      switch (trimmed.slice(0, slash)) {
+        case "openai":
+          return wire("codex", rest);
+        case "anthropic":
+          return wire("claude", rest);
+        case "google":
+        case "antigravity":
+          return wire("google", rest);
+        case "opencode":
+          return wire("go", rest);
+        case "opencode-go":
+          return wire("go", rest, "opencode-go/");
+        default:
+          return null;
+      }
+    }
+    default:
+      return null;
+  }
 }
 
 const AuthFile = Schema.Struct({
@@ -282,7 +351,8 @@ const CODEX_HUB: HubProvider = {
 
 const GROK_CLI_VERSION = "1.0.77";
 
-// Keyed by the auth-files `provider`; accounts of any other provider are skipped.
+// Keyed by the auth-files `provider`. Google pool state comes from model-eligibility:
+// Antigravity's local usage reader is not a per-account quota probe usable through api-call.
 const HUB_PROVIDERS = new Map<string, HubProvider>([
   ["codex", CODEX_HUB],
   [
@@ -357,30 +427,52 @@ export const makeCliproxyApi = Effect.gen(function* () {
     hub: CliproxyHub,
     path: string,
     body?: unknown,
+    timeout = "15 seconds",
   ) {
     const url = yield* Effect.try({
       try: () => {
         const base = new URL(hub.url);
+        if (!/^https?:$/.test(base.protocol) || base.username || base.password) {
+          throw new TypeError("Invalid hub URL");
+        }
         // Users often paste the hub's web panel URL, which ends in management.html.
-        base.pathname = base.pathname.replace(/(\/management\.html)?\/?$/i, "/");
+        base.pathname = base.pathname.replace(/(\/management\.html)?\/*$/i, "/");
         return new URL(`v0/management/${path}`, base).toString();
       },
       catch: () => new UsageLimitSourceError({ detail: "The hub URL is not valid." }),
     });
-    const request = (
-      body === undefined ? HttpClientRequest.get(url) : HttpClientRequest.post(url)
-    ).pipe(HttpClientRequest.setHeader("Authorization", `Bearer ${hub.managementKey}`));
+    const request = body === undefined ? HttpClientRequest.get(url) : HttpClientRequest.post(url);
+    const authorized =
+      hub.managementKey.length > 0
+        ? HttpClientRequest.setHeader(request, "Authorization", `Bearer ${hub.managementKey}`)
+        : request;
     const response = yield* client
-      .execute(body === undefined ? request : request.pipe(HttpClientRequest.bodyJsonUnsafe(body)))
+      .execute(
+        body === undefined ? authorized : authorized.pipe(HttpClientRequest.bodyJsonUnsafe(body)),
+      )
       .pipe(
         Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.flatMap((response) => response.json),
-        Effect.timeout("15 seconds"),
+        Effect.timeout(timeout),
         Effect.mapError(
           (error) => new UsageLimitSourceError({ detail: describeManagementFailure(error) }),
         ),
       );
     return response;
+  });
+
+  const modelEligibility = Effect.fn("CliproxyApi.modelEligibility")(function* (
+    hub: CliproxyHub,
+    lane: string,
+    model: string,
+  ): Effect.fn.Return<ModelEligibility | null> {
+    const query = new URLSearchParams({ lane, model });
+    return yield* management(hub, `model-eligibility?${query}`, undefined, "5 seconds").pipe(
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+      Effect.flatMap(decodeModelEligibility),
+      Effect.map((result) => (result.lane === lane && result.model === model ? result : null)),
+      Effect.orElseSucceed(() => null),
+    );
   });
 
   const authFiles = Effect.fn("CliproxyApi.authFiles")(function* (hub: CliproxyHub) {
@@ -547,5 +639,5 @@ export const makeCliproxyApi = Effect.gen(function* () {
       ),
     );
   });
-  return { readAccounts, consume };
+  return { readAccounts, consume, modelEligibility };
 });

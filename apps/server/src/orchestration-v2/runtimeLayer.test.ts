@@ -14804,12 +14804,18 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         assert.isUndefined(
           (yield* projections.getLimitRecoveryCandidates(sweep)).find((row) => row.id === threadId),
         );
+        const bounce = (yield* projections.getLimitRecoveryCandidates({
+          ...sweep,
+          snooze: true,
+        })).find((row) => row.id === threadId);
+        assert.isTrue(bounce?.poolQuotaContinuation);
         const limitRecovery = { runId: blockedRun.id, resetAt: nextReset, autoResume: true };
         yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
           autoResumeLimitedThreads: true,
         });
+        const requestId = CommandId.make(`recovery:${scenario}:auto-arm`);
         yield* orchestrator.autoArmLimitRecovery({
-          commandId: CommandId.make(`recovery:${scenario}:auto-arm`),
+          commandId: requestId,
           threadId,
           limitRecovery,
         });
@@ -14817,13 +14823,21 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           (yield* orchestrator.getThreadProjection(threadId)).thread.limitRecovery?.runId,
           blockedRun.id,
         );
-        const requestId = CommandId.make(`recovery:${scenario}:existing-arm`);
+        const explicitRequestId = CommandId.make(`recovery:${scenario}:explicit-arm`);
         yield* orchestrator.dispatch({
           type: "thread.metadata.update",
-          commandId: requestId,
+          commandId: explicitRequestId,
           threadId,
           limitRecovery,
         });
+        assert.deepInclude(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.limitRecovery,
+          {
+            runId: blockedRun.id,
+            autoResume: true,
+            requestId: explicitRequestId,
+          },
+        );
         yield* TestClock.adjust("1 minute");
         const due = yield* DateTime.now;
         const candidate = (yield* projections.getLimitRecoveryCandidates({
@@ -14834,7 +14848,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         assert.isDefined(candidate);
         const second = limitRecoveryCommand(candidate!, false, DateTime.toEpochMillis(due));
         assert(second?.type === "message.dispatch");
-        assert.equal(second.usageLimitRecoveryRequestId, requestId);
+        assert.equal(second.usageLimitRecoveryRequestId, explicitRequestId);
         yield* orchestrator.dispatch(second);
         const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
         assert.equal(resumed.usageLimitContinuationOfRunId, blockedRun.id);

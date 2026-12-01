@@ -2,6 +2,13 @@ import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwarene
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
+import {
+  countConsecutiveZeroProgressBounces,
+  isUsageLimitCircuitBroken,
+  MAX_OVERDUE_ARM_MS,
+  spentFleetixPoolContinuation,
+  usageLimitRecoveryAncestry,
+} from "./usageLimitRecoveryPolicy.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
@@ -50,6 +57,8 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
   GuestShareId,
+  ModelSelection,
+  ProviderDriverKind,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
@@ -208,7 +217,15 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "updatedAt"
   | "limitRecovery"
   | "snoozedUntil"
-> & { readonly poolQuotaContinuation?: boolean };
+> & {
+  readonly providerInstanceId: ModelSelection["instanceId"];
+  readonly driver: ProviderDriverKind | null;
+  readonly model: string | null;
+  readonly failureCode: string | null;
+  readonly fleetixPoolQuotaRoute?: string;
+  readonly consecutiveZeroProgressBounces: number;
+  readonly poolQuotaContinuation?: boolean;
+};
 
 export type ProjectionThreadPullRequests = Pick<
   OrchestrationV2AppThread,
@@ -5019,35 +5036,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       function* (options: Parameters<ProjectionStoreV2Shape["getLimitRecoveryCandidates"]>[0]) {
         const rows = yield* sql<{
           readonly payload_json: string;
-          readonly run_id: string;
-          readonly completed_at: string | null;
+          readonly run_payload_json: string;
           readonly failure_payload_json: string;
-          readonly pool_quota_continuation: 0 | 1;
+          readonly driver: ProviderDriverKind | null;
           readonly last_error: string | null;
         }>`
-          SELECT t.payload_json, r.run_id, r.completed_at,
+          SELECT t.payload_json, r.payload_json AS run_payload_json,
             item.payload_json AS failure_payload_json,
-            CASE WHEN (CASE WHEN json_valid(item.payload_json)
-                THEN json_extract(item.payload_json, '$.failure.code') END) IS 'FLEETIX_POOL_QUOTA'
-              THEN EXISTS (
-                WITH RECURSIVE ancestry(run_id) AS (
-                  VALUES (r.run_id)
-                  -- UNION deduplicates run IDs, including malformed cycles.
-                  UNION
-                  SELECT json_extract(ancestor.payload_json, '$.restartContinuationOfRunId')
-                  FROM ancestry
-                  JOIN orchestration_v2_projection_runs ancestor USING (run_id)
-                  WHERE ancestor.thread_id = t.thread_id
-                    AND json_extract(ancestor.payload_json, '$.restartContinuationOfRunId') IS NOT NULL
-                )
-                SELECT 1 FROM ancestry
-                JOIN orchestration_v2_projection_runs ancestor USING (run_id)
-                WHERE ancestor.thread_id = t.thread_id
-                  AND json_extract(ancestor.payload_json, '$.usageLimitContinuationOfRunId') IS NOT NULL
-                  AND (ancestor.run_id = r.run_id OR json_extract(ancestor.payload_json, '$.startedAt') IS NOT NULL)
-              )
-              ELSE 0
-            END AS pool_quota_continuation,
+            json_extract(provider_thread.payload_json, '$.driver') AS driver,
             (
               SELECT json_extract(session.payload_json, '$.lastError')
               -- Keep bindings outermost: one provider instance can hold every session.
@@ -5073,6 +5069,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               latest.ordinal DESC, latest.run_id DESC
             LIMIT 1
           ) AND r.status = 'failed'
+          LEFT JOIN orchestration_v2_projection_provider_threads provider_thread
+            ON provider_thread.provider_thread_id = json_extract(r.payload_json, '$.providerThreadId')
           INNER JOIN orchestration_v2_projection_turn_items item ON item.turn_item_id = (
             SELECT error.turn_item_id FROM orchestration_v2_projection_turn_items error
             WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id
@@ -5097,14 +5095,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_valid(item.payload_json)
             AND json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
-            AND json_extract(item.payload_json, '$.failure.resetAt') IS NOT NULL
-            AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$.updatedAt')))
+            AND (
+              json_extract(item.payload_json, '$.failure.resetAt') IS NULL
+              OR julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$.updatedAt')))
+            )
             AND (
               (
                 json_extract(t.payload_json, '$.limitRecovery.runId') IS r.run_id
-                AND json_extract(t.payload_json, '$.limitRecovery.resetAt') IS json_extract(item.payload_json, '$.failure.resetAt')
                 AND json_extract(t.payload_json, '$.limitRecovery.autoResume') = 1
-                AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) <= julianday(${DateTime.formatIso(options.now)})
+                AND julianday(json_extract(t.payload_json, '$.limitRecovery.resetAt')) <= julianday(${DateTime.formatIso(options.now)})
                 AND (
                   json_extract(t.payload_json, '$.snoozedUntil') IS NULL
                   OR julianday(json_extract(t.payload_json, '$.snoozedUntil')) <= julianday(${DateTime.formatIso(options.now)})
@@ -5113,10 +5112,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               OR (
                 (
                   json_extract(t.payload_json, '$.limitRecovery.runId') IS NOT r.run_id
-                  OR json_extract(t.payload_json, '$.limitRecovery.resetAt') IS NOT json_extract(item.payload_json, '$.failure.resetAt')
+                  OR (
+                    json_extract(t.payload_json, '$.limitRecovery.runId') IS r.run_id
+                    AND json_extract(t.payload_json, '$.limitRecovery.autoResume') = 1
+                    AND (
+                      julianday(json_extract(t.payload_json, '$.limitRecovery.resetAt')) IS NULL
+                      OR (
+                        json_extract(item.payload_json, '$.failure.resetAt') IS NOT NULL
+                        AND julianday(json_extract(t.payload_json, '$.limitRecovery.resetAt')) <
+                          julianday(json_extract(item.payload_json, '$.failure.resetAt'))
+                      )
+                    )
+                  )
                 )
                 AND (
-                  (${booleanInt(options.autoResume)} AND NOT pool_quota_continuation)
+                  ${booleanInt(options.autoResume)}
                   OR (${booleanInt(options.snooze)} AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)}))
                 )
                 -- A subagent of a settled, archived or deleted parent is abandoned work.
@@ -5139,29 +5149,83 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ORDER BY t.thread_id
         `;
         const candidates: Array<ProjectionLimitRecoveryCandidate> = [];
+        const nowMs = DateTime.toEpochMillis(options.now);
         for (const row of rows) {
           const thread = yield* decodeThreadPayload(row.payload_json);
           const item = yield* decodeTurnItemPayload(row.failure_payload_json);
-          const summary = threadErrorSummary(
-            item.type === "error" ? item.failure : null,
-            row.last_error,
-          );
+          if (item.type !== "error") continue;
+          const run = yield* decodeRunPayload(row.run_payload_json);
+          const summary = threadErrorSummary(item.failure, row.last_error);
           if (summary.lastErrorClass !== "usage_limit") continue;
+          const failureResetMs = Date.parse(summary.usageLimitResetAt ?? "");
+          const recoveryResetMs = Date.parse(thread.limitRecovery?.resetAt ?? "");
+          const needsArm =
+            thread.limitRecovery?.runId !== run.id ||
+            !Number.isFinite(recoveryResetMs) ||
+            recoveryResetMs < failureResetMs;
+          if (
+            needsArm &&
+            nowMs - DateTime.toEpochMillis(run.completedAt ?? thread.updatedAt) >
+              MAX_OVERDUE_ARM_MS &&
+            !(nowMs - failureResetMs <= MAX_OVERDUE_ARM_MS)
+          )
+            continue;
+          let consecutiveZeroProgressBounces = 0;
+          let poolQuotaContinuation = false;
+          if (run.usageLimitContinuationOfRunId != null || run.restartContinuationOfRunId != null) {
+            const { runs } = yield* getThreadRecords(thread.id, ["runs"]);
+            const ancestors = Array.from(usageLimitRecoveryAncestry(run, runs), (step) => step.run);
+            poolQuotaContinuation = spentFleetixPoolContinuation(
+              item.failure?.code,
+              run,
+              ancestors,
+            );
+            const ancestorRunIds = ancestors.map((ancestor) => ancestor.id);
+            const rootNodeIds = ancestors.flatMap(({ rootNodeId }) =>
+              rootNodeId === null ? [] : [rootNodeId],
+            );
+            const history = yield* getThreadRecords(thread.id, ["turnItems", "messages"], {
+              turnItemRunIds: ancestorRunIds,
+              messageRunIds: ancestorRunIds,
+            });
+            // Only root turns can establish progress, including those without an attempt.
+            const providerTurns = yield* sql<PayloadRow>`
+              SELECT payload_json FROM orchestration_v2_projection_provider_turns
+              WHERE thread_id = ${thread.id} AND status = 'completed'
+                AND node_id IN (SELECT value FROM json_each(${encodeIdList(rootNodeIds)}))
+            `.pipe(Effect.flatMap(decodeRows(decodeProviderTurnPayload, thread.id)));
+            consecutiveZeroProgressBounces = countConsecutiveZeroProgressBounces({
+              ...history,
+              providerTurns,
+              runs: ancestors,
+              run,
+            });
+          }
+          const circuitBroken =
+            poolQuotaContinuation || isUsageLimitCircuitBroken(consecutiveZeroProgressBounces);
+          if (needsArm && circuitBroken && !(options.snooze && failureResetMs > nowMs)) continue;
           candidates.push({
             id: thread.id,
             status: "failed",
             lastErrorClass: summary.lastErrorClass,
             usageLimitResetAt: summary.usageLimitResetAt,
-            latestRunId: RunId.make(row.run_id),
-            latestRunCompletedAt:
-              row.completed_at === null ? null : DateTime.makeUnsafe(row.completed_at),
+            latestRunId: run.id,
+            latestRunCompletedAt: run.completedAt,
             updatedAt: thread.updatedAt,
             archivedAt: thread.archivedAt,
             settledOverride: thread.settledOverride,
             pendingRuntimeRequest: null,
             limitRecovery: thread.limitRecovery ?? null,
             snoozedUntil: thread.snoozedUntil ?? null,
-            ...(row.pool_quota_continuation === 1 ? { poolQuotaContinuation: true } : {}),
+            providerInstanceId: run.providerInstanceId,
+            driver: row.driver,
+            model: run.modelSelection?.model ?? thread.modelSelection.model,
+            failureCode: item.failure?.code ?? null,
+            ...(item.failure?.fleetixPoolQuotaRoute === undefined
+              ? {}
+              : { fleetixPoolQuotaRoute: item.failure.fleetixPoolQuotaRoute }),
+            consecutiveZeroProgressBounces,
+            ...(poolQuotaContinuation ? { poolQuotaContinuation: true } : {}),
           });
         }
         return candidates;

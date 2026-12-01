@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   ProviderDriverKind,
@@ -9,6 +10,7 @@ import {
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -481,45 +483,212 @@ it.each([
   ).toBe(expected);
 });
 
-it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold the failure", () =>
+it.effect("uses the serving model's eligibility before reading legacy account quotas", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
-    const roomLeft = { ...hub([{ windows: [spent("five_hour", 2)] }]), origin: "http://hub.test" };
-    const cached = {
-      ...roomLeft,
-      accounts: roomLeft.accounts.map((account) => ({
-        ...account,
-        usageLimits: {
-          ...account.usageLimits,
-          windows: account.usageLimits.windows.map((window) => ({ ...window, usedPercent: 99 })),
-        },
-      })),
-    };
-    let current: ReadonlyArray<UsageLimitSourceSnapshot> = [cached];
-    let refresh: Effect.Effect<void> = Effect.sync(() => {
-      current = [roomLeft];
+    let eligible = 0;
+    let verifiedReset: string | null = at(2);
+    let rejectAnonymous = false;
+    const fleetixSourceId = UsageLimitSourceId.make("fleetix-proxy");
+    const source = (url: string, enabled = true) => ({
+      kind: "cliproxy" as const,
+      url,
+      enabled,
+      managementKey: "management-key",
     });
-    const lookup = UsageLimitSources.UsageLimitResetFallback.pipe(
-      Effect.flatMap((fallback) =>
-        fallback.resetAt(ProviderDriverKind.make("claudeAgent"), "http://hub.test", null),
-      ),
-      Effect.provide(
-        UsageLimitSources.layerResetFallback.pipe(
-          Layer.provide(
-            Layer.mock(UsageLimitSources.UsageLimitSources)({
-              current: Effect.sync(() => current),
-              refresh: Effect.suspend(() => refresh),
+    const settings = ServerSettings.layerTest({
+      usageLimitSources: {
+        [UsageLimitSourceId.make("empty")]: source("https://empty.test/management.html"),
+        [UsageLimitSourceId.make("disabled")]: source("https://disabled.test", false),
+        [UsageLimitSourceId.make("go")]: {
+          ...source("https://go.test/pool/management.html"),
+          managementKey: "",
+        },
+        [fleetixSourceId]: source("http://localhost:8317/"),
+      },
+    });
+    const layer = UsageLimitSources.layerModelEligibility.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          settings,
+          NodeCrypto.layer,
+          NodeServices.layer,
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: { T3_ANTIGRAVITY_TRUSTED_POOL_PROXY_URL: "http://127.0.0.1:8317/" },
             }),
+          ),
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make((request) =>
+              Effect.sync(() => {
+                const url = new URL(request.url);
+                const trusted = url.hostname === "127.0.0.1";
+                const authorized = request.headers.authorization === "Bearer management-key";
+                const lane = url.searchParams.get("lane");
+                const model = url.searchParams.get("model");
+                expect(model).toBe(
+                  lane === "go" ? "opencode-go/glm" : lane === "google" ? "gemini" : "glm",
+                );
+                expect(
+                  trusted || url.hostname === "localhost"
+                    ? lane === "google"
+                    : ["go", "claude", "codex"].includes(lane!),
+                ).toBe(true);
+                if (!trusted) {
+                  expect(authorized).toBe(["empty.test", "localhost"].includes(url.hostname));
+                }
+                if (lane === "claude" || lane === "codex") expect(url.hostname).toBe("go.test");
+                expect(url.hostname).not.toBe("disabled.test");
+                if (url.hostname === "go.test") {
+                  expect(url.pathname).toBe("/pool/v0/management/model-eligibility");
+                } else if (trusted) {
+                  expect(url.pathname).toBe("/v0/management/model-eligibility");
+                }
+                if (trusted && rejectAnonymous && !authorized) {
+                  return HttpClientResponse.fromWeb(request, new Response(null, { status: 401 }));
+                }
+                const supported = url.hostname === "go.test" || lane === "google";
+                return HttpClientResponse.fromWeb(
+                  request,
+                  Response.json({
+                    lane,
+                    model,
+                    eligible_accounts: supported ? eligible : 0,
+                    supported_accounts: supported ? 2 : 0,
+                    available_capacity_units: eligible,
+                    total_capacity_units: supported ? 2 : 0,
+                    verified_next_reset_at: verifiedReset,
+                    best_effort_next_reset_at: at(3),
+                    blocking_reasons: [],
+                  }),
+                );
+              }),
+            ),
           ),
         ),
       ),
     );
-    // The last poll saw room; the account was spent after it.
-    expect(yield* lookup).toBe(at(2));
-    current = [cached];
-    refresh = Effect.never;
-    const stalled = yield* Effect.forkChild(lookup);
-    yield* TestClock.adjust("5 seconds");
-    expect(yield* Fiber.join(stalled)).toBeNull();
+    yield* Effect.gen(function* () {
+      const eligibility = yield* UsageLimitSources.UsageLimitModelEligibility;
+      const fallback = yield* UsageLimitSources.UsageLimitResetFallback;
+      const driver = ProviderDriverKind.make("opencode");
+      const model = "opencode-go/glm";
+      expect(
+        yield* eligibility.check({ driver, model, endpoint: "https://empty.test/v1" }),
+      ).toMatchObject({ supported_accounts: 0 });
+      expect(
+        yield* eligibility.check({ driver, model, endpoint: "https://other.test" }),
+      ).toBeNull();
+      const google = { driver: ProviderDriverKind.make("antigravity"), model: "google/gemini" };
+      expect(yield* eligibility.check(google)).toMatchObject({ supported_accounts: 2 });
+      rejectAnonymous = true;
+      expect(yield* eligibility.check(google)).toBeNull();
+      expect(
+        yield* eligibility.check({ ...google, endpoint: "http://localhost:8317/v1" }),
+      ).toMatchObject({ supported_accounts: 2 });
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        usageLimitSources: { [fleetixSourceId]: source("http://127.0.0.1:8317") },
+      });
+      expect(yield* eligibility.check(google)).toMatchObject({ supported_accounts: 2 });
+      expect(yield* eligibility.check({ ...google, endpoint: "https://other.test" })).toBeNull();
+      for (const endpoint of ["", "ftp://127.0.0.1:8317"]) {
+        expect(yield* eligibility.check({ ...google, endpoint })).toBeNull();
+      }
+      for (const kind of ["claudeAgent", "codex"] as const) {
+        const direct = { driver: ProviderDriverKind.make(kind), model: "glm", endpoint: null };
+        expect(yield* eligibility.check(direct)).toBeNull();
+        expect(
+          yield* eligibility.check({ ...direct, endpoint: "https://go.test/v1" }),
+        ).toMatchObject({
+          supported_accounts: 2,
+        });
+      }
+      expect(yield* fallback.resetAt(driver, null, model)).toBe(at(2));
+      expect(yield* fallback.resetAt(google.driver, null, google.model, true)).toBe(at(2));
+      for (const invalid of [null, at(0), "tomorrow", "1970-02-30T01:00:00Z"]) {
+        verifiedReset = invalid;
+        expect(yield* fallback.resetAt(driver, null, model)).toBe(at(3));
+        expect(yield* fallback.resetAt(google.driver, null, google.model, true)).toBeNull();
+      }
+      eligible = 1;
+      expect(yield* fallback.resetAt(driver, "https://go.test", model)).toBeNull();
+    }).pipe(
+      Effect.provide(
+        UsageLimitSources.layerResetFallback.pipe(
+          Layer.provideMerge(layer),
+          Layer.provide(Layer.mock(UsageLimitSources.UsageLimitSources)({})),
+        ),
+      ),
+    );
   }),
+);
+
+it.effect.each([null, 0])(
+  "the reset fallback refreshes its hub with unsupported eligibility (%s)",
+  (supportedAccounts) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const roomLeft = {
+        ...hub([{ windows: [spent("five_hour", 2)] }]),
+        origin: "http://hub.test",
+      };
+      const cached = {
+        ...roomLeft,
+        accounts: roomLeft.accounts.map((account) => ({
+          ...account,
+          usageLimits: {
+            ...account.usageLimits,
+            windows: account.usageLimits.windows.map((window) => ({ ...window, usedPercent: 99 })),
+          },
+        })),
+      };
+      let current: ReadonlyArray<UsageLimitSourceSnapshot> = [cached];
+      let refresh: Effect.Effect<void> = Effect.sync(() => {
+        current = [roomLeft];
+      });
+      const lookup = UsageLimitSources.UsageLimitResetFallback.pipe(
+        Effect.flatMap((fallback) =>
+          fallback.resetAt(ProviderDriverKind.make("claudeAgent"), "http://hub.test", null),
+        ),
+        Effect.provide(
+          UsageLimitSources.layerResetFallback.pipe(
+            Layer.provide(
+              Layer.succeed(UsageLimitSources.UsageLimitModelEligibility, {
+                check: () =>
+                  Effect.succeed(
+                    supportedAccounts === null
+                      ? null
+                      : {
+                          lane: "claude",
+                          model: "sonnet",
+                          eligible_accounts: 0,
+                          supported_accounts: supportedAccounts,
+                          available_capacity_units: 0,
+                          total_capacity_units: 0,
+                          verified_next_reset_at: null,
+                          best_effort_next_reset_at: null,
+                          blocking_reasons: [],
+                        },
+                  ),
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.sync(() => current),
+                refresh: Effect.suspend(() => refresh),
+              }),
+            ),
+          ),
+        ),
+      );
+      // The last poll saw room; the account was spent after it.
+      expect(yield* lookup).toBe(at(2));
+      current = [cached];
+      refresh = Effect.never;
+      const stalled = yield* Effect.forkChild(lookup);
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Fiber.join(stalled)).toBeNull();
+    }),
 );

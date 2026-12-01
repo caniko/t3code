@@ -234,22 +234,34 @@ function threadCreatedEvent(
 
 const layer = it.layer(layerTest);
 
-it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the snapshot", () =>
+const resetCases = [
+  ["cursor", "http://hub.test:8317", undefined, true],
+  ["opencode", undefined, undefined, true],
+  ["antigravity", undefined, "oauth-personal", true],
+  ["antigravity", undefined, "oauth-personal", false],
+  ["antigravity", undefined, "api-key", false],
+] as const;
+it.effect.each(resetCases)("backfills a hub's reset (%s)", (testCase) =>
   Effect.gen(function* () {
+    const [kind, endpoint, authType, usesHub] = testCase;
     const refreshed = yield* Deferred.make<void>();
+    const driverKind = ProviderDriverKind.make(kind);
+    const instanceId = ProviderInstanceId.make(`${kind}-work`);
     const adapter = yield* ProviderAdapter.ProviderAdapterV2.pipe(
       Effect.provide(
         Layer.mock(ProviderAdapter.ProviderAdapterV2)({
-          instanceId: ProviderInstanceId.make("cursor-work"),
-          driver: ProviderDriverKind.make("cursor"),
+          instanceId,
+          driver: driverKind,
+          getFleetixPoolQuotaRoute: () =>
+            Effect.succeed(kind === "antigravity" && usesHub ? "a".repeat(64) : undefined),
         }),
       ),
     );
     const instance: ProviderInstance = {
-      instanceId: ProviderInstanceId.make("cursor-work"),
-      driverKind: ProviderDriverKind.make("cursor"),
+      instanceId,
+      driverKind,
       continuationIdentity: {
-        driverKind: ProviderDriverKind.make("cursor"),
+        driverKind,
         continuationKey: "work",
       },
       enabled: true,
@@ -266,7 +278,7 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
       snapshot: {
         refreshUsage: Deferred.succeed(refreshed, undefined).pipe(Effect.asVoid),
         getSnapshot: Effect.succeed({
-          auth: { status: "authenticated", endpoint: "http://hub.test:8317" },
+          auth: { status: "authenticated", type: authType, endpoint },
         } as ServerProvider),
         refresh: Effect.die("unused"),
         resolveMaintenance: () => Effect.die("unused"),
@@ -275,7 +287,7 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
       },
     };
     const lookups: ProviderInstanceId[] = [];
-    const hubLookups: Array<[string, string, string | null]> = [];
+    const hubLookups: Array<[string, string | null, string | null]> = [];
     const instances = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
       getInstance: (id) =>
         Effect.sync(() => {
@@ -328,14 +340,14 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
           const event = stored[0]?.event;
           assert.equal(
             event?.type === "turn-item.updated" && event.payload.type === "error"
-              ? event.payload.failure.resetAt
+              ? (event.payload.failure.resetAt ?? undefined)
               : undefined,
-            "2026-11-13T18:00:00.000Z",
+            usesHub ? "2026-11-13T18:00:00.000Z" : undefined,
           );
         }
       }
       assert.deepEqual(lookups, [instance.instanceId, instance.instanceId]);
-      assert.deepEqual(hubLookups, [["cursor", "http://hub.test:8317", "gpt-5.4"]]);
+      assert.deepEqual(hubLookups, usesHub ? [[kind, endpoint ?? null, "gpt-5.4"]] : []);
       yield* Deferred.await(refreshed);
     }).pipe(
       Effect.provide(makeLayerTest(layerTestEventSink, instances)),

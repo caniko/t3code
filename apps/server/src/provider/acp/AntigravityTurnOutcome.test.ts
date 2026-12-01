@@ -360,7 +360,37 @@ describe("watchAntigravityPromptOutcome", () => {
         const outcome = yield* poolOutcome(GOOGLE_POOL_DENIAL, http, true, true);
         assert.equal(outcome?.failure.code, "FLEETIX_POOL_QUOTA");
         assert.isUndefined(outcome?.failure.resetAt, http);
+        assert.equal(outcome?.failure.fleetixPoolQuotaRoute, verifiedRoute, http);
       }
+      const variant =
+        "RESOURCE_EXHAUSTED (code 429): No eligible accounts are available right now.";
+      const proxied = yield* poolOutcome(variant, diagnostic(headers([value])), true);
+      assert.equal(proxied?.failure.code, "FLEETIX_POOL_QUOTA");
+      assert.equal(proxied?.failure.resetAt, "1970-01-01T01:00:00.000Z");
+      for (const trusted of [true, false]) {
+        const unavailable = yield* poolOutcome(
+          "UNAVAILABLE (code 503): The pool is temporarily unavailable.",
+          diagnostic(headers([value]), "HTTP/1.1 503 Service Unavailable"),
+          trusted,
+        );
+        assert.equal(unavailable?.failure.class, "provider_error");
+        assert.isUndefined(unavailable?.failure.resetAt);
+      }
+      const diagnosticOnly = yield* turn(
+        [
+          [
+            ERROR_MESSAGE,
+            poolQuotaPayload(
+              "",
+              '{"reason":"QUOTA_EXHAUSTED"}',
+              "",
+              diagnostic("{}", "HTTP/1.1 503 Service Unavailable"),
+            ),
+          ],
+        ],
+        { stopReason: "refusal" },
+      );
+      assert.equal(diagnosticOnly?.failure.code, "UNAVAILABLE");
       assert.isUndefined(yield* turn([]));
       assert.isUndefined(yield* turn([[PLANNER_RESPONSE, poolDenial]]));
       assert.isUndefined(

@@ -696,15 +696,28 @@ export const layer: Layer.Layer<
                 ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
                 : input.event.failure;
               // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
-              const endpoint =
-                reported.class === "usage_limit" && reported.resetAt == null
-                  ? (yield* Effect.flatMap(
-                      instances.getInstance(input.providerInstanceId),
-                      (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
-                    ))?.auth.endpoint
+              const needsReset = reported.class === "usage_limit" && reported.resetAt == null;
+              const instance = needsReset
+                ? yield* instances.getInstance(input.providerInstanceId)
+                : undefined;
+              const auth = (yield* instance?.snapshot.getSnapshot ?? Effect.undefined)?.auth;
+              const endpoint = auth?.endpoint ?? null;
+              const poolQuota = reported.code === "FLEETIX_POOL_QUOTA";
+              const route =
+                needsReset && input.event.driver === "antigravity" && endpoint === null
+                  ? yield* (
+                      instance?.orchestrationAdapter.getFleetixPoolQuotaRoute?.() ??
+                      Effect.undefined
+                    )
                   : undefined;
+              const noAntigravityPool =
+                input.event.driver === "antigravity" &&
+                (poolQuota
+                  ? reported.fleetixPoolQuotaRoute === undefined ||
+                    (instance !== undefined && route !== reported.fleetixPoolQuotaRoute)
+                  : endpoint === null && route === undefined);
               const hubResetAt =
-                endpoint === undefined
+                !needsReset || noAntigravityPool
                   ? null
                   : yield* Effect.gen(function* () {
                       // The failing run's model, which may differ from a selection changed mid-turn.
@@ -721,7 +734,7 @@ export const layer: Layer.Layer<
                     }).pipe(
                       Effect.orElseSucceed(() => null),
                       Effect.flatMap((model) =>
-                        usageLimitResets.resetAt(input.event.driver, endpoint, model),
+                        usageLimitResets.resetAt(input.event.driver, endpoint, model, poolQuota),
                       ),
                     );
               const failure = hubResetAt === null ? reported : { ...reported, resetAt: hubResetAt };

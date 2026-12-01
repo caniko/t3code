@@ -143,7 +143,7 @@ it.effect.each([
       const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
         { name: "task-cancel-usage-limit" },
         layerAdapters,
-        { runEffectWorker: false },
+        { runEffectWorker: false, autoResumeLimitedThreads: true },
       );
       const layerOrchestration = Layer.merge(
         layerOrchestrator,

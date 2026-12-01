@@ -12,7 +12,8 @@ import {
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
-import { hubRoutes } from "@t3tools/shared/usageLimits";
+import { antigravityWindowLimitsModel, hubRoutes } from "@t3tools/shared/usageLimits";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -33,7 +34,8 @@ import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
-import { makeCliproxyApi } from "./cliproxyApi.ts";
+import { loopbackHttpOrigin } from "../provider/antigravityAuthSupport.ts";
+import { makeCliproxyApi, resolveProxyLaneAndModel, type ModelEligibility } from "./cliproxyApi.ts";
 
 const decodeHttpQuotaJson = Schema.decodeUnknownEffect(Schema.fromJsonString(HttpQuotaResponse));
 const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResponse")(function* (
@@ -127,6 +129,14 @@ function missingManagementKey(config: UsageLimitSourceConfig): string {
     : "Could not read the management key from its secret provider.";
 }
 
+const readManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
+  secrets: SecretResolver.SecretResolver["Service"],
+  config: UsageLimitSourceConfig,
+) {
+  const resolved = yield* resolveSettingsSecrets(secrets, UsageLimitSourceConfig, config);
+  return settingsSecretLiteral(resolved.managementKey);
+});
+
 /** @public */
 export const make = Effect.gen(function* () {
   const api = yield* makeCliproxyApi;
@@ -134,12 +144,6 @@ export const make = Effect.gen(function* () {
   const settingsService = yield* Settings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
-  const readManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
-    config: UsageLimitSourceConfig,
-  ) {
-    const resolved = yield* resolveSettingsSecrets(secrets, UsageLimitSourceConfig, config);
-    return settingsSecretLiteral(resolved.managementKey);
-  });
   const stateRef = yield* Ref.make<ReadonlyArray<UsageLimitSourceSnapshot>>([]);
   const changes = yield* Effect.acquireRelease(
     PubSub.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>(),
@@ -164,7 +168,7 @@ export const make = Effect.gen(function* () {
         : {}),
       checkedAt,
     } as const;
-    const managementKey = yield* readManagementKey(config);
+    const managementKey = yield* readManagementKey(secrets, config);
     if (config.kind === "http") {
       if (!url || !/^https?:$/.test(url.protocol) || url.username || url.password) {
         return { ...base, accounts: [], error: "Invalid HTTP quota source URL." };
@@ -244,7 +248,7 @@ export const make = Effect.gen(function* () {
         detail: "The usage limit source is missing or disabled.",
       });
     }
-    const managementKey = yield* readManagementKey(config);
+    const managementKey = yield* readManagementKey(secrets, config);
     if (managementKey.length === 0) {
       return yield* new UsageLimitSourceError({ detail: missingManagementKey(config) });
     }
@@ -311,6 +315,85 @@ export const layer = Layer.effect(UsageLimitSources, make).pipe(
   Layer.provide(SecretResolverLayer.layer),
 );
 
+export interface UsageLimitModelEligibilityQuery {
+  readonly driver: ProviderDriverKind;
+  readonly providerInstanceId?: string;
+  readonly endpoint?: string | null;
+  readonly model: string | null;
+}
+
+export class UsageLimitModelEligibility extends Context.Reference<{
+  readonly check: (
+    query: UsageLimitModelEligibilityQuery,
+  ) => Effect.Effect<ModelEligibility | null>;
+}>("t3/usage/UsageLimitModelEligibility", {
+  defaultValue: () => ({ check: () => Effect.succeed(null) }),
+}) {}
+
+function httpOrigin(endpoint: string | undefined) {
+  const url = URL.parse(endpoint ?? "");
+  return url && /^https?:$/.test(url.protocol) && !url.username && !url.password
+    ? url.origin
+    : null;
+}
+
+export const layerModelEligibility = Layer.effect(
+  UsageLimitModelEligibility,
+  Effect.gen(function* () {
+    const api = yield* makeCliproxyApi;
+    const settings = yield* Settings.ServerSettingsService;
+    const secrets = yield* SecretResolver.SecretResolver;
+    const trustedProxyUrl = yield* Config.String("T3_ANTIGRAVITY_TRUSTED_POOL_PROXY_URL").pipe(
+      Effect.orElseSucceed(() => ""),
+    );
+    const trustedProxyOrigin = loopbackHttpOrigin(trustedProxyUrl.trim()) ?? null;
+    return {
+      check: Effect.fn("UsageLimitModelEligibility.check")(
+        function* (query: UsageLimitModelEligibilityQuery) {
+          const route = resolveProxyLaneAndModel(query.driver, query.model);
+          if (!route) return null;
+          const trustedOrigin = query.driver === "antigravity" ? trustedProxyOrigin : null;
+          const explicitEndpoint = query.endpoint?.trim();
+          const origin =
+            explicitEndpoint === undefined ? trustedOrigin : httpOrigin(explicitEndpoint);
+          if (origin === null && (explicitEndpoint !== undefined || query.driver !== "opencode"))
+            return null;
+          const { usageLimitSources } = yield* settings.getSettings;
+          let first: ModelEligibility | null = null;
+          let matched = false;
+          for (const config of Object.values(usageLimitSources)) {
+            if (!config.enabled || config.kind !== "cliproxy") continue;
+            const configuredOrigin = httpOrigin(config.url);
+            if (configuredOrigin === null || (origin !== null && configuredOrigin !== origin))
+              continue;
+            const managementKey = yield* readManagementKey(secrets, config);
+            if (!managementKey && typeof config.managementKey !== "string") continue;
+            matched = true;
+            const result = yield* api.modelEligibility(
+              { url: config.url, managementKey },
+              route.lane,
+              route.model,
+            );
+            if (result && result.supported_accounts > 0) return result;
+            first ??= result;
+          }
+          if (!matched && trustedOrigin !== null && origin === trustedOrigin) {
+            // A trusted URL is not a management credential. Proxies that require one return 401,
+            // which modelEligibility treats as unavailable.
+            return yield* api.modelEligibility(
+              { url: trustedOrigin, managementKey: "" },
+              route.lane,
+              route.model,
+            );
+          }
+          return first;
+        },
+        Effect.orElseSucceed(() => null),
+      ),
+    };
+  }),
+).pipe(Layer.provide(SecretResolverLayer.layer));
+
 /** A hub returns a usage limit only when every account it routes the model to is spent. */
 export function hubPoolResetAt(
   sources: ReadonlyArray<UsageLimitSourceSnapshot>,
@@ -324,7 +407,10 @@ export function hubPoolResetAt(
     // An unread account may be the one still blocked, so its refill is unknown.
     if (account.usageLimits.unavailable) return null;
     const spent = account.usageLimits.windows.filter(
-      (window) => window.usedPercent >= 100 && windowLimitsModel(window, model),
+      (window) =>
+        window.usedPercent >= 100 &&
+        windowLimitsModel(window, model) &&
+        (account.driver !== "antigravity" || antigravityWindowLimitsModel(window, model)),
     );
     if (spent.length === 0) return null;
     const resets = spent.map((window) => Date.parse(window.resetsAt ?? ""));
@@ -339,33 +425,60 @@ export function hubPoolResetAt(
 export class UsageLimitResetFallback extends Context.Reference<{
   readonly resetAt: (
     driver: ProviderDriverKind,
-    endpoint: string,
+    endpoint: string | null,
     model: string | null,
+    verifiedOnly?: boolean,
   ) => Effect.Effect<string | null>;
 }>("t3/usage/UsageLimitResetFallback", {
   defaultValue: () => ({ resetAt: () => Effect.succeed(null) }),
 }) {}
 
+export function parseFutureResetAt(value: string | null | undefined, minMs: number): string | null {
+  if (value == null) return null;
+  const date = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
+  // Date.parse silently repairs invalid calendar dates and 24:00.
+  const wall = date && DateTime.make(`${date[1]}Z`);
+  return date?.[0] === value &&
+    wall?._tag === "Some" &&
+    DateTime.formatIso(wall.value).slice(0, 19) === date?.[1] &&
+    Date.parse(value) > minMs
+    ? value
+    : null;
+}
+
 export const layerResetFallback = Layer.effect(
   UsageLimitResetFallback,
   Effect.gen(function* () {
     const sources = yield* UsageLimitSources;
+    const eligibility = yield* UsageLimitModelEligibility;
     return {
-      resetAt: Effect.fn("UsageLimitResetFallback.resetAt")(function* (driver, endpoint, model) {
-        // Only the hub at the instance's endpoint serves its turns.
-        const atEndpoint = Effect.map(sources.current, (current) =>
-          current.filter((source) => source.origin === endpoint),
-        );
-        if ((yield* atEndpoint).length === 0) return null;
-        // The pool usually ran out after the last poll, so the cached accounts still show room.
-        yield* sources.refresh.pipe(Effect.timeout("5 seconds"), Effect.ignore);
-        return hubPoolResetAt(
-          yield* atEndpoint,
-          driver,
-          model,
-          DateTime.toEpochMillis(yield* DateTime.now),
-        );
-      }),
+      resetAt: Effect.fn("UsageLimitResetFallback.resetAt")(
+        function* (driver, endpoint, model, verifiedOnly) {
+          const pool = yield* eligibility.check({ driver, endpoint, model });
+          if (pool !== null && pool.supported_accounts > 0) {
+            if (pool.eligible_accounts > 0) return null;
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            return (
+              parseFutureResetAt(pool.verified_next_reset_at, nowMs) ??
+              (verifiedOnly ? null : parseFutureResetAt(pool.best_effort_next_reset_at, nowMs))
+            );
+          }
+          if (verifiedOnly || endpoint === null) return null;
+          // Only the hub at the instance's endpoint serves its turns.
+          const atEndpoint = Effect.map(sources.current, (current) =>
+            current.filter((source) => source.origin === endpoint),
+          );
+          if ((yield* atEndpoint).length === 0) return null;
+          // The pool usually ran out after the last poll, so the cached accounts still show room.
+          yield* sources.refresh.pipe(Effect.timeout("5 seconds"), Effect.ignore);
+          return hubPoolResetAt(
+            yield* atEndpoint,
+            driver,
+            model,
+            DateTime.toEpochMillis(yield* DateTime.now),
+          );
+        },
+      ),
     };
   }),
 );

@@ -73,7 +73,15 @@ const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(funct
     yield* fs.writeFileString(filePath, contents);
   }
   yield* runGit(cwd, ["add", "README.md", ...Object.keys(files)]);
-  yield* runGit(cwd, ["commit", "-m", "initial"]);
+  yield* runGit(cwd, [
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "core.hooksPath=.git/fixture-hooks",
+    "commit",
+    "-m",
+    "initial",
+  ]);
   return cwd;
 });
 

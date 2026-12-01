@@ -631,16 +631,36 @@ const claudeUsageLimit = (message: string | undefined) =>
     ? { resetAt: /\bResets at (\d{4}-\d\d-\d\dT[\d:.]+Z)\.?\s*$/.exec(message)?.[1] ?? null }
     : undefined;
 
-// OpenCode types an empty balance as provider.quota too, but it answers
-// that with HTTP 402 and it never resets. Usage windows and budgets are 429.
-const isUsageLimit = (error: {
-  readonly type: string;
-  readonly status?: number | undefined;
-  readonly message: string;
-}) =>
-  (error.type === "provider.quota" && error.status !== 402) ||
-  error.type === "provider.rate-limit" ||
-  claudeUsageLimit(error.message) !== undefined;
+const decodePoolDenial = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.Literal("error"),
+      error: Schema.Struct({ type: Schema.Literal("usage_limit_reached") }),
+    }),
+  ),
+);
+
+export function makeOpenCode2ExecutionFailure(
+  error: EventOf<"session.execution.failed">["data"]["error"],
+  retryable?: boolean,
+) {
+  const claudeLimit = claudeUsageLimit(error.message);
+  // OpenCode v2 forwards the body, not response headers. The management API supplies the pool reset.
+  const poolDenied = error.status === 429 && Option.isSome(decodePoolDenial(error.response?.body));
+  // An empty balance also uses provider.quota, but returns HTTP 402 and does not reset.
+  const usageLimit =
+    (error.type === "provider.quota" && error.status !== 402) ||
+    error.type === "provider.rate-limit" ||
+    claudeLimit !== undefined ||
+    poolDenied;
+  return makeProviderFailure({
+    message: readableProviderErrorMessage(error.message, error.status, error.response?.body),
+    code: error.type,
+    class: usageLimit ? "usage_limit" : "provider_error",
+    resetAt: claudeLimit?.resetAt ?? null,
+    retryable: retryable ?? null,
+  });
+}
 
 const INTERRUPT_TIMEOUT = 10_000;
 const INSTRUCTIONS_KEY = "t3-code";
@@ -1699,12 +1719,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           maxAttempts: null,
           retryDelayMs: Math.max(0, Math.trunc(delayMs)),
         },
-        failure: makeProviderFailure({
-          message: readableProviderErrorMessage(error.message, error.status, error.response?.body),
-          code: error.type,
-          class: isUsageLimit(error) ? "usage_limit" : "provider_error",
-          retryable: true,
-        }),
+        failure: makeOpenCode2ExecutionFailure(error, true),
         startedAt: turn.retry?.startedAt ?? (yield* DateTime.now),
       };
       yield* emitRetry(state, turn, "running");
@@ -3090,18 +3105,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           });
         case "session.execution.interrupted":
           return yield* endExecution(state, turn, { status: "interrupted" });
-        case "session.execution.failed": {
-          const { type, message, status, response } = event.data.error;
+        case "session.execution.failed":
           return yield* endExecution(state, turn, {
             status: "failed",
-            failure: makeProviderFailure({
-              message: readableProviderErrorMessage(message, status, response?.body),
-              code: type,
-              class: isUsageLimit(event.data.error) ? "usage_limit" : "provider_error",
-              resetAt: claudeUsageLimit(message)?.resetAt ?? null,
-            }),
+            failure: makeOpenCode2ExecutionFailure(event.data.error),
           });
-        }
         default:
           return;
       }

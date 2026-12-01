@@ -161,7 +161,7 @@ const layerTest = Layer.mergeAll(
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerPlatformTest),
 );
@@ -4347,6 +4347,12 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
 
     it.effect("tracks a child's usage-limit auto-resume as a follow-up", () =>
       Effect.gen(function* () {
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const { autoResumeLimitedThreads } = yield* settings.getSettings;
+        yield* Effect.acquireRelease(
+          settings.updateSettings({ autoResumeLimitedThreads: true }),
+          () => settings.updateSettings({ autoResumeLimitedThreads }).pipe(Effect.ignore),
+        );
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
         const now = yield* DateTime.now;

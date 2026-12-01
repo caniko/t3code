@@ -58,6 +58,7 @@ import {
   reconcileOpenCodePromptAdmissionStatus,
 } from "./adapter.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeOpenCode2ExecutionFailure } from "./v2/adapter.ts";
 
 const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const decodeOpenCodeSettings = Schema.decodeEffect(OpenCodeSettings);
@@ -709,6 +710,30 @@ describe("OpenCodeAdapterV2", () => {
       assert.equal(terminal?.failure?.class, "usage_limit");
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
+
+  it("uses the structured v2 pool denial only for HTTP 429 and leaves its reset to the hub", () => {
+    const error = {
+      type: "provider.unknown",
+      message: "Provider rejected request",
+      status: 429,
+      response: {
+        body: JSON.stringify({
+          type: "error",
+          error: { type: "usage_limit_reached", message: "All pool accounts are unavailable" },
+        }),
+      },
+    };
+    for (const retryable of [undefined, true]) {
+      const failure = makeOpenCode2ExecutionFailure(error, retryable);
+      assert.equal(failure.class, "usage_limit");
+      assert.isUndefined(failure.resetAt);
+    }
+    assert.equal(makeOpenCode2ExecutionFailure({ ...error, status: 503 }).class, "provider_error");
+    assert.equal(
+      makeOpenCode2ExecutionFailure({ ...error, response: { body: "usage_limit_reached" } }).class,
+      "provider_error",
+    );
+  });
 
   it.effect("applies a changed runtime policy to the session on resume and turn start", () =>
     Effect.gen(function* () {

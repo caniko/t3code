@@ -1,11 +1,13 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
-import { makeCliproxyApi } from "./cliproxyApi.ts";
+import { ProviderDriverKind } from "@t3tools/contracts";
+import { makeCliproxyApi, resolveProxyLaneAndModel } from "./cliproxyApi.ts";
 
 const config = {
   kind: "cliproxy",
@@ -13,6 +15,97 @@ const config = {
   managementKey: "management-secret",
   enabled: true,
 } as const;
+const eligibility = {
+  lane: "google",
+  model: "claude/opus & fast",
+  eligible_accounts: 0,
+  supported_accounts: 8,
+  available_capacity_units: 0,
+  total_capacity_units: 27,
+  verified_next_reset_at: null,
+  best_effort_next_reset_at: "2026-11-27T08:24:12Z",
+  blocking_reasons: ["quota_exhausted"],
+} as const;
+
+it.effect("reads model eligibility at the prefixed management URL, failing closed", () =>
+  Effect.gen(function* () {
+    const hub = { ...config, url: `${config.url}/team-a/management.html` };
+    const api = yield* makeCliproxyApi.pipe(
+      Effect.provide(NodeCrypto.layer),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.gen(function* () {
+            const url = new URL(request.url);
+            expect(request.method).toBe("GET");
+            expect(url.pathname).toBe("/team-a/v0/management/model-eligibility");
+            expect(url.searchParams.get("lane")).toBe("google");
+            const model = url.searchParams.get("model");
+            expect(request.headers.authorization).toBe(
+              model === "malformed" ? undefined : "Bearer management-secret",
+            );
+            if (model === "stalled") return yield* Effect.never;
+            return HttpClientResponse.fromWeb(
+              request,
+              model === "missing"
+                ? new Response(null, { status: 404 })
+                : model === "malformed"
+                  ? Response.json({ supported_accounts: 8 })
+                  : model === "negative-eligible"
+                    ? Response.json({ ...eligibility, eligible_accounts: -1 })
+                    : model === "negative-supported"
+                      ? Response.json({ ...eligibility, supported_accounts: -1 })
+                      : Response.json(eligibility),
+            );
+          }),
+        ),
+      ),
+    );
+    expect(yield* api.modelEligibility(hub, "google", eligibility.model)).toEqual(eligibility);
+    expect(yield* api.modelEligibility(hub, "google", "missing")).toBeNull();
+    expect(yield* api.modelEligibility(hub, "google", "negative-eligible")).toBeNull();
+    expect(yield* api.modelEligibility(hub, "google", "negative-supported")).toBeNull();
+    expect(
+      yield* api.modelEligibility({ ...hub, managementKey: "" }, "google", "malformed"),
+    ).toBeNull();
+    const stalled = yield* Effect.forkChild(api.modelEligibility(hub, "google", "stalled"));
+    yield* TestClock.adjust("5 seconds");
+    expect(yield* Fiber.join(stalled)).toBeNull();
+  }),
+);
+
+it("maps provider models to the proxy's wire lane and model", () => {
+  for (const [driver, model, lane, wireModel] of [
+    ["antigravity", " antigravity/gemini ", "google", "gemini"],
+    ["claudeAgent", "anthropic/claude-opus[1M]", "claude", "claude-opus"],
+    ["claudeAgent", "anthropic/ claude-opus [1m]", "claude", "claude-opus"],
+    ["codex", "openai/gpt", "codex", "gpt"],
+    ["opencode", "openai/gpt", "codex", "gpt"],
+    ["opencode", "anthropic/claude[1m]", "claude", "claude"],
+    ["opencode", "google/gemini", "google", "gemini"],
+    ["opencode", "antigravity/gemini", "google", "gemini"],
+    ["opencode", "opencode-go/deepseek-v4.1-flash", "go", "opencode-go/deepseek-v4.1-flash"],
+    ["opencode", "opencode/glm", "go", "glm"],
+    ["opencode", "glm", "go", "glm"],
+  ] as const) {
+    expect(resolveProxyLaneAndModel(ProviderDriverKind.make(driver), model)).toEqual({
+      lane,
+      model: wireModel,
+    });
+  }
+  for (const model of [
+    null,
+    " ",
+    " default ",
+    "atlas-local/qwen",
+    "openai/",
+    "openai/ default",
+    "opencode-go/",
+    "opencode-go/default",
+  ]) {
+    expect(resolveProxyLaneAndModel(ProviderDriverKind.make("opencode"), model)).toBeNull();
+  }
+});
 const accounts = [
   {
     id: "first.json",

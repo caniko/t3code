@@ -610,7 +610,7 @@ export function buildAntigravityAcpSpawnInput(input: {
   };
 }
 
-function loopbackHttpOrigin(value: string | undefined): string | undefined {
+export function loopbackHttpOrigin(value: string | undefined): string | undefined {
   if (
     value === undefined ||
     !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):[1-9][0-9]{0,4}\/?$/i.test(value) ||

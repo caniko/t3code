@@ -9029,7 +9029,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         });
         const candidate = candidates.find((row) => row.id === threadId);
         if (lastErrorClass === "usage_limit") {
-          assert.deepEqual(candidate, {
+          assert.deepInclude(candidate, {
             id: sqlShell.id,
             status: sqlShell.status,
             lastErrorClass: sqlShell.lastErrorClass,
@@ -9042,6 +9042,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             pendingRuntimeRequest: null,
             limitRecovery: sqlShell.limitRecovery,
             snoozedUntil: sqlShell.snoozedUntil,
+            providerInstanceId,
+            driver: null,
+            model: modelSelection.model,
+            consecutiveZeroProgressBounces: 0,
           });
         } else assert.isUndefined(candidate);
         assert.isUndefined(candidates.find((row) => row.id === otherThreadId));
@@ -9247,10 +9251,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         occurredAt: now,
         payload: { ...limitItem, failure: { ...limitItem.failure, code: "FLEETIX_POOL_QUOTA" } },
       });
-      assert.isUndefined(
-        (yield* store.getLimitRecoveryCandidates({ ...recoveryOptions, autoResume: true })).find(
+      assert.equal(
+        (yield* store.getLimitRecoveryCandidates({ ...recoveryOptions, snooze: true })).find(
           (row) => row.id === threadId,
-        ),
+        )?.consecutiveZeroProgressBounces,
+        0,
+      );
+      assert.isUndefined(
+        (yield* store.getLimitRecoveryCandidates({
+          ...recoveryOptions,
+          now: DateTime.add(reset, { hours: 25 }),
+          autoResume: true,
+        })).find((row) => row.id === threadId),
       );
       assert.isTrue(
         (yield* store.getLimitRecoveryCandidates({ ...recoveryOptions, snooze: true })).find(
@@ -9266,13 +9278,82 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ),
       );
       assert.strictEqual(yield* store.getLimitRecoveryWakeAt(now), DateTime.toEpochMillis(reset));
+      const updatedReset = DateTime.formatIso(DateTime.add(reset, { minutes: 1 }));
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:later-failure-reset"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...limitItem,
+          failure: { ...limitItem.failure, code: "FLEETIX_POOL_QUOTA", resetAt: updatedReset },
+        },
+      });
+      const rearmOptions = { ...recoveryOptions, autoResume: true, snooze: true };
+      const candidate = Effect.map(store.getLimitRecoveryCandidates(rearmOptions), (rows) =>
+        rows.find((row) => row.id === threadId),
+      );
+      assert.equal((yield* candidate)?.usageLimitResetAt, updatedReset);
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.limitRecovery.resetAt', 'invalid')
+        WHERE thread_id = ${threadId}`;
+      assert.equal((yield* candidate)?.usageLimitResetAt, updatedReset);
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.limitRecovery', json(${encodeUnknownJsonString(recovery)}))
+        WHERE thread_id = ${threadId}`;
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:restore-reset"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...limitItem, failure: { ...limitItem.failure, code: "FLEETIX_POOL_QUOTA" } },
+      });
       assert.isNull(yield* store.getLimitRecoveryWakeAt(reset));
       const due = (yield* store.getLimitRecoveryCandidates({
         ...recoveryOptions,
         now: reset,
       })).find((row) => row.id === threadId)!;
-      assert.isTrue(due?.poolQuotaContinuation);
+      assert.equal(due.consecutiveZeroProgressBounces, 0);
       assert.deepEqual(due.limitRecovery, recovery);
+      const later = DateTime.add(reset, { minutes: 1 });
+      const rescheduled = { ...recovery, resetAt: DateTime.formatIso(later) };
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.limitRecovery', json(${encodeUnknownJsonString(rescheduled)}))
+        WHERE thread_id = ${threadId}`;
+      const scan = (now: DateTime.Utc, autoResume = false) =>
+        store
+          .getLimitRecoveryCandidates({ ...recoveryOptions, now, autoResume })
+          .pipe(Effect.map((rows) => rows.find((row) => row.id === threadId)));
+      assert.isUndefined(yield* scan(reset, true));
+      assert.deepEqual((yield* scan(later))?.limitRecovery, rescheduled);
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:unknown-reset"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...limitItem, failure: { ...limitItem.failure, resetAt: null } },
+      });
+      assert.deepEqual((yield* scan(later))?.limitRecovery, rescheduled);
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_remove(payload_json, '$.limitRecovery')
+        WHERE thread_id = ${threadId}`;
+      assert.deepInclude(yield* scan(now, true), {
+        providerInstanceId,
+        driver: null,
+        model: modelSelection.model,
+        failureCode: "usageLimitExceeded",
+        usageLimitResetAt: null,
+      });
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:known-reset"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: limitItem,
+      });
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.limitRecovery', json(${encodeUnknownJsonString(recovery)}))
+        WHERE thread_id = ${threadId}`;
       yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
         (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
         VALUES ('limit-shell:pending-request', ${threadId}, ${original.rootNodeId}, 'approval', 'pending', ${DateTime.formatIso(now)}, '{}')`;

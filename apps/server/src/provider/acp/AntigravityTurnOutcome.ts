@@ -253,34 +253,49 @@ function delimitedField(bytes: Uint8Array, field: number) {
   return value;
 }
 
-function poolDenial(payload: Uint8Array, trustHeader: boolean, now: DateTime.Utc | undefined) {
+function poolDenial(
+  payload: Uint8Array,
+  trustHeader: boolean,
+  now: DateTime.Utc | undefined,
+):
+  | { readonly message: string; readonly resetAt?: string; readonly unavailable?: true }
+  | null
+  | undefined {
+  const unavailable = { message: "Service temporarily unavailable.", unavailable: true as const };
+  let serviceUnavailable = false;
   try {
     // Antigravity 1.5.12 stores the normalized message at 24.3.2 and 24.3.9, not in HTTP diagnostics.
     const errorStep = delimitedField(payload, 24);
     const error = errorStep && delimitedField(errorStep, 3);
     if (error === undefined) return null;
     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const diagnostic = delimitedField(error, 3);
+    const status =
+      diagnostic === undefined
+        ? undefined
+        : /^HTTP(?:\/(?:1\.[01]|2(?:\.0)?))? (\d{3})(?: |\r?\n)/.exec(
+            Buffer.from(diagnostic.subarray(0, 32)).toString("utf8"),
+          )?.[1];
+    serviceUnavailable = status === "503";
+    const resetAt =
+      status === "429" && trustHeader && now !== undefined && diagnostic !== undefined
+        ? poolQuotaResetAt(diagnostic, DateTime.toEpochMillis(now))
+        : undefined;
     let decoded = false;
     for (const field of [2, 9]) {
       const normalized = delimitedField(error, field);
       if (!normalized?.length) continue;
       const message = decoder.decode(normalized);
       decoded = true;
+      if (serviceUnavailable) return { ...unavailable, message };
+      if (resetAt !== undefined) return { message, resetAt };
       if (message !== POOL_DENIAL && message !== GOOGLE_POOL_DENIAL) continue;
-      if (!trustHeader || now === undefined) return { message };
-      const diagnostic = delimitedField(error, 3);
-      return {
-        message,
-        resetAt:
-          diagnostic === undefined
-            ? undefined
-            : poolQuotaResetAt(diagnostic, DateTime.toEpochMillis(now)),
-      };
+      return { message };
     }
-    return decoded ? undefined : null;
+    return serviceUnavailable ? unavailable : decoded ? undefined : null;
   } catch (error) {
     if (error instanceof ProtobufReader.ProtobufReaderError || error instanceof TypeError)
-      return null;
+      return serviceUnavailable ? unavailable : null;
     throw error;
   }
 }
@@ -295,8 +310,7 @@ function poolQuotaResetAt(diagnostic: Uint8Array, nowMs: number): string | undef
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
       bytes.subarray(0, headEnd),
     );
-    const [status, ...head] = text.split(/\r?\n/);
-    if (!/^HTTP(?:\/1\.[01])? 429 /.test(status ?? "")) return undefined;
+    const [, ...head] = text.split(/\r?\n/);
     const headers = head.filter((line) => line.startsWith("Headers: "));
     if (headers.length !== 1) return undefined;
     const json = headers[0]!.slice("Headers: ".length);
@@ -361,6 +375,16 @@ function turnFailure(
     payload == null || step?.truncated
       ? null
       : poolDenial(payload, fleetixPoolQuotaRoute !== undefined, now);
+  if (pool?.unavailable) {
+    return reusable(
+      makeProviderFailure({
+        class: "provider_error",
+        message: pool.message,
+        code: "UNAVAILABLE",
+        retryable: true,
+      }),
+    );
+  }
   if (pool != null) {
     return reusable({
       ...makeProviderFailure({
@@ -370,18 +394,26 @@ function turnFailure(
         retryable: true,
         resetAt: pool.resetAt ?? null,
       }),
-      ...(pool.resetAt === undefined || fleetixPoolQuotaRoute === undefined
-        ? {}
-        : { fleetixPoolQuotaRoute }),
+      ...(fleetixPoolQuotaRoute === undefined ? {} : { fleetixPoolQuotaRoute }),
     });
   }
   const text = payload == null ? "" : new TextDecoder().decode(payload);
+  const apiError = API_ERROR.exec(text) ?? statusError(text);
+  if (apiError?.[1] === "503") {
+    return reusable(
+      makeProviderFailure({
+        class: "provider_error",
+        message: apiError[2]!.trim(),
+        code: apiError[3] ?? null,
+        retryable: true,
+      }),
+    );
+  }
   // A discarded tail can contain the pool marker even when the retained prefix decodes.
   const legacyResetAt =
     step?.truncated || (pool === null && POOL_QUOTA_TEXT.test(text))
       ? null
       : (resetAtFrom(text, retired ? undefined : now) ?? null);
-  const apiError = API_ERROR.exec(text) ?? statusError(text);
   // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
   if (stopReason === "refusal" || QUOTA_EXHAUSTED.test(text)) {
     return reusable(

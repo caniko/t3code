@@ -7,6 +7,7 @@ import * as DateTime from "effect/DateTime";
  * `retryContinuationStart` retries a cut continuation, then leave the hold for the user.
  */
 export const QUEUE_HOLD_RETRY_DELAYS_MS = [30_000, 120_000, 300_000];
+export const QUEUE_HOLD_RESUME_COMMAND_PREFIX = "command:resume:effect:queue-hold-retry:";
 
 // The ladder restarts after each completed run, so a thread keeps its retries for later failures.
 export const queueHoldRetryEffectId = (
