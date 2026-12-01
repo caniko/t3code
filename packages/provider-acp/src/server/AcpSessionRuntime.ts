@@ -33,6 +33,7 @@ import { AgentScope, AgentScopeThreadId, RAISE_OOM_SCORE_LINE } from "@t3tools/s
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+import { applyProjectPortalTmpdir } from "@t3tools/provider-core/server/projectPortalTmpdir";
 import { appendAcpStderrTail, sanitizeAcpStderrExcerpt } from "./stderr.ts";
 import {
   collectSessionConfigOptionValues,
@@ -1435,6 +1436,22 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             cause: new Error("Contained ACP command was not found on PATH"),
           });
         });
+  const baseSpawnEnv: NodeJS.ProcessEnv = { ...process.env, ...options.spawn.env };
+  const portalAwareEnv =
+    options.spawn.cwd === undefined
+      ? baseSpawnEnv
+      : applyProjectPortalTmpdir(baseSpawnEnv, options.spawn.cwd);
+  const portalTmpOverlay: Record<string, string> = {};
+  for (const key of ["TMPDIR", "TMP", "TEMP"] as const) {
+    const nextValue = portalAwareEnv[key];
+    if (nextValue !== undefined && nextValue !== baseSpawnEnv[key]) {
+      portalTmpOverlay[key] = nextValue;
+    }
+  }
+  const effectiveSpawnEnv =
+    Object.keys(portalTmpOverlay).length === 0
+      ? options.spawn.env
+      : { ...options.spawn.env, ...portalTmpOverlay };
   const agentScope = yield* AgentScope;
   const scopedLaunch =
     linuxCgroupLease !== undefined || spawnCommand.shell
@@ -1444,7 +1461,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           args: spawnCommand.args,
           name: "acp",
           threadId: yield* AgentScopeThreadId,
-          env: { ...process.env, ...options.spawn.env },
+          env: portalAwareEnv,
         });
   const scopedSpawnCommand =
     scopedLaunch === undefined ? spawnCommand : { ...scopedLaunch, shell: false };
@@ -1462,9 +1479,9 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         };
   const spawnEnvironment =
     linuxCgroupLease === undefined
-      ? options.spawn.env
+      ? effectiveSpawnEnv
       : {
-          ...options.spawn.env,
+          ...effectiveSpawnEnv,
           ELECTRON_RUN_AS_NODE: "1",
           T3_ACP_CGROUP_WRAPPER: "1",
         };
