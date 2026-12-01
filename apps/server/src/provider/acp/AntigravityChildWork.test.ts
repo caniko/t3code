@@ -513,7 +513,12 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           .makeDirectory(path.dirname(file), { recursive: true })
           .pipe(Effect.andThen(fs.writeFileString(file, JSON.stringify(value))));
       };
-      const child = (conversationId: string, state: string, callId: string) =>
+      const child = (
+        conversationId: string,
+        state: string,
+        callId: string,
+        name = "invoke_subagent",
+      ) =>
         Effect.all([
           writeJson([ROOT, ".system_generated", "subagents", `${conversationId}.json`], {
             conversationId,
@@ -523,8 +528,9 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           writeJson([conversationId, ".system_generated", "messages", "launch.json"], {
             sender: ROOT,
             content: LAUNCH.prompt,
+            timestamp: "2026-11-22T00:00:00Z",
             sourceMetadata: {
-              tool: { conversationId: ROOT, toolCall: { id: callId, name: "invoke_subagent" } },
+              tool: { conversationId: ROOT, toolCall: { id: callId, name } },
             },
           }),
         ]);
@@ -532,14 +538,17 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       // agy 1.5.13 `manage_subagents(kill)` only rewrites the record's state; nothing reaches the parent's inbox.
       yield* child(CHILD, "SUBAGENT_STATE_ALIVE", "call_alive");
       yield* child(killed, "SUBAGENT_STATE_KILLED", "call_killed");
+      yield* child("swarm-1", "SUBAGENT_STATE_ALIVE", "call_swarm", "swarm");
+      yield* writeJson([ROOT, ".system_generated", "swarm", "board.jsonl"], { agent: "foo" });
+      yield* writeJson([ROOT, ".system_generated", "swarm", "members.json"], { members: 1 });
 
       expect(
         yield* readAntigravityChildrenAtWork({
           profileDirectory: profile,
           rootSessionId: ROOT,
-          toolCallIds: ["call_alive", "call_killed"],
+          toolCallIds: ["call_alive", "call_killed", "call_swarm"],
         }),
-      ).toEqual(["call_alive"]);
+      ).toEqual(["call_alive", "call_swarm"]);
     }),
   );
 

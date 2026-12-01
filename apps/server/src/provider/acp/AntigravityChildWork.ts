@@ -1171,6 +1171,7 @@ const decodeChildMessage = Schema.decodeUnknownOption(
     Schema.Struct({
       sender: Schema.String,
       content: Schema.optional(Schema.String),
+      timestamp: Schema.optional(Schema.Unknown),
       sourceMetadata: Schema.optional(
         Schema.Struct({
           tool: Schema.optional(
@@ -1339,7 +1340,7 @@ async function readDetachedSubagent(profileRoot: string, rootSessionId: string, 
 
 /**
  * agy 1.5 records detached children under `subagents/` instead of a SQLite `INVOKE_SUBAGENT` step;
- * the child's own inbox carries the parent's launching `invoke_subagent` tool call id.
+ * the child's own inbox carries the parent's launching `invoke_subagent` or `swarm` tool call id.
  */
 async function findDetachedInvokeRecord(
   profileRoot: string,
@@ -1530,11 +1531,60 @@ export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingRepl
   },
 );
 
+const decodeSwarmMembers = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      members: Schema.Record(Schema.String, Schema.Struct({ conversation_id: Schema.String })),
+    }),
+  ),
+);
+const decodeBoardEntry = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ agent: Schema.String, time: Schema.String })),
+);
+
+async function readSwarmFile(path: string, size: number) {
+  await using file = await NodeFSP.open(
+    path,
+    NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
+  );
+  if (!(await file.stat()).isFile()) throw new Error("Unreadable swarm record");
+  const buffer = Buffer.alloc(size);
+  const { bytesRead } = await file.read(buffer, 0, size, 0);
+  return buffer.toString("utf8", 0, bytesRead);
+}
+
+async function readSwarmBoardPosters(
+  profileRoot: string,
+  rootSessionId: string,
+  launchedAt: ReadonlyMap<string, number>,
+) {
+  const directory = ["antigravity-acp", "brain", rootSessionId, ".system_generated", "swarm"];
+  const members = await antigravityManagedPath(profileRoot, [...directory, "members.json"], "file");
+  const board = await antigravityManagedPath(profileRoot, [...directory, "board.jsonl"], "file");
+  const reported = new Set<string>();
+  if (members === undefined || board === undefined) return reported;
+  if (members.info.size > MAX_STEP_BYTES || board.info.size > MAX_SCAN_BYTES) return reported;
+  const roster = Option.getOrThrow(
+    decodeSwarmMembers(await readSwarmFile(members.path, members.info.size)),
+  );
+  const byName = new Map(Object.entries(roster.members));
+  for (const line of (await readSwarmFile(board.path, board.info.size)).split("\n")) {
+    const entry = Option.getOrUndefined(decodeBoardEntry(line));
+    if (entry === undefined) continue;
+    const member = byName.get(entry.agent);
+    if (member === undefined) continue;
+    const start = launchedAt.get(member.conversation_id);
+    // agy writes board time in local whole seconds. An ambiguous same-second post proves nothing.
+    if (start !== undefined && Date.parse(entry.time.replace(" ", "T")) > start) {
+      reported.add(member.conversation_id);
+    }
+  }
+  return reported;
+}
+
 /**
- * agy 1.5 children outlive their `invoke_subagent` call and the agent reports no end for them:
- * a child is done, or waits for guidance, once its message is in the parent's inbox or its record
- * says it was killed. Returns the launching tool call ids of children with neither; none when the
- * records prove nothing.
+ * agy 1.5 children outlive their launch call. They stay active until they report to the parent
+ * (inbox or swarm board) or their record says they were killed.
  */
 export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenAtWork")(
   function* (input: {
@@ -1557,7 +1607,8 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         profileRoot,
         input.rootSessionId,
       );
-      const atWork = new Set<string>();
+      const atWork: Array<{ childId: string; toolCallId: string; swarm: boolean }> = [];
+      const swarmLaunchTimes = new Map<string, number>();
       for (const childId of childIds) {
         if (reported.has(childId)) continue;
         const swarmMember = swarmMembers.get(childId);
@@ -1572,11 +1623,35 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         for (const message of await readInbox(profileRoot, childId)) {
           const launch = detachedLaunchCall(message, input.rootSessionId);
           if (launch !== undefined && input.toolCallIds.includes(launch.id)) {
-            atWork.add(launch.id);
+            const swarm = launch.name === "swarm";
+            if (swarm && typeof message.timestamp === "string") {
+              const start = Date.parse(message.timestamp);
+              if (Number.isFinite(start)) {
+                swarmLaunchTimes.set(
+                  childId,
+                  Math.max(swarmLaunchTimes.get(childId) ?? start, start),
+                );
+              }
+            }
+            atWork.push({ childId, toolCallId: launch.id, swarm });
           }
         }
       }
-      return [...atWork];
+      if (swarmLaunchTimes.size === 0)
+        return [...new Set(atWork.map(({ toolCallId }) => toolCallId))];
+      // A malformed swarm board must not hide ordinary detached children.
+      const boardReports = await readSwarmBoardPosters(
+        profileRoot,
+        input.rootSessionId,
+        swarmLaunchTimes,
+      ).catch(() => new Set<string>());
+      return [
+        ...new Set(
+          atWork.flatMap(({ childId, toolCallId, swarm }) =>
+            swarm && boardReports.has(childId) ? [] : [toolCallId],
+          ),
+        ),
+      ];
     };
     return yield* Effect.tryPromise({
       try: read,

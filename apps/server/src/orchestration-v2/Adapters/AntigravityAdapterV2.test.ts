@@ -4262,6 +4262,94 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("keeps a recreated swarm worker running until its own board report", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-antigravity-swarm-",
+      });
+      const coordinator = "mock-session-1";
+      const records = (id: string, kind: string) =>
+        path.join(profile, "antigravity-acp", "brain", id, ".system_generated", kind);
+      const write = (dir: string, name: string, value: unknown) =>
+        fileSystem
+          .makeDirectory(dir, { recursive: true })
+          .pipe(
+            Effect.andThen(fileSystem.writeFileString(path.join(dir, name), JSON.stringify(value))),
+          );
+      const swarm = records(coordinator, "swarm");
+      const board = path.join(swarm, "board.jsonl");
+      const launch = {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-recreated-foo",
+        kind: "other",
+        title: "Run swarm",
+        status: "completed",
+        rawInput: { action: "add", name: "foo", brief: "Read it" },
+      } as const;
+      yield* write(records(coordinator, "subagents"), "old-foo.json", {
+        conversationId: "old-foo",
+        state: "SUBAGENT_STATE_KILLED",
+      });
+      yield* write(records(coordinator, "subagents"), "new-foo.json", {
+        conversationId: "new-foo",
+        state: "SUBAGENT_STATE_ALIVE",
+      });
+      yield* write(records("new-foo", "messages"), "launch.json", {
+        sender: coordinator,
+        timestamp: DateTime.formatIso(DateTime.makeUnsafe(Date.parse("2026-11-22T12:00:00.500"))),
+        sourceMetadata: { tool: { toolCall: { id: launch.toolCallId, name: "swarm" } } },
+      });
+      yield* write(swarm, "members.json", {
+        members: { foo: { conversation_id: "new-foo" } },
+      });
+      const oldPost = JSON.stringify({
+        seq: 1,
+        agent: "foo",
+        time: "2026-11-22 12:00:00",
+        text: "@coordinator Old worker done",
+      });
+      yield* fileSystem.writeFileString(board, `${oldPost}\n`);
+      const { startTurn, throughPromptSettled, usage, offers, send, until } =
+        yield* openSessionWithRunningCommand({}, profile, undefined, {
+          initialToolCalls: [launch],
+        });
+      yield* startTurn(1, false);
+      const prompt = yield* throughPromptSettled;
+      const started = prompt.findLast((event) => event.type === "subagent.updated");
+      assert.deepInclude(started?.subagent, {
+        title: "@foo",
+        prompt: "Read it",
+        status: "running",
+      });
+
+      yield* TestClock.adjust("10 minutes");
+      const newPost = JSON.stringify({
+        seq: 2,
+        agent: "foo",
+        time: "2026-11-22 12:00:01",
+        text: "@coordinator New worker done",
+      });
+      yield* fileSystem.writeFileString(board, `${oldPost}\n${newPost}\n`);
+      yield* send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "The new worker reported." },
+      });
+      yield* send(usage);
+      yield* TestClock.adjust("3 seconds");
+      const run = yield* until((event) => event.type === "turn.terminal");
+      const ended = run.at(-1);
+      assert.equal(ended?.type === "turn.terminal" && ended.status, "completed");
+      assert.equal(
+        run.findLast((event) => event.type === "subagent.updated")?.subagent.status,
+        "idle",
+      );
+      assert.include(JSON.stringify(run), "The new worker reported.");
+      assert.lengthOf(offers, 0, "the open run needs no continuation");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("ends a continuation run whose replayed reply launched a subagent", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

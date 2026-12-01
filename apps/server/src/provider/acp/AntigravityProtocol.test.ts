@@ -47,6 +47,7 @@ describe("native Antigravity subagent tools", () => {
       "start_subagent",
       "Run command",
       "Running manage_task",
+      "Run swarm",
     ]) {
       expect(classifyAntigravitySubagentToolCall({ ...toolCall, title }, {})).toBeUndefined();
     }
@@ -56,6 +57,19 @@ describe("native Antigravity subagent tools", () => {
         {},
       ),
     ).toBeUndefined();
+  });
+
+  it("treats only swarm add as a detached worker launch", () => {
+    const classify = (action: string) =>
+      classifyAntigravitySubagentToolCall({
+        toolCallId: "call_worker",
+        kind: "other",
+        title: "Run swarm",
+        data: { rawInput: { action, name: "foo", brief: "Read it" } },
+      });
+    expect(classify("add")).toBe("subagent");
+    expect(classify("post")).toBeUndefined();
+    expect(classify("remove")).toBeUndefined();
   });
 
   it("recognizes history starts and bounds the launch output", () => {
