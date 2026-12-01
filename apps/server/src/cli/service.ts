@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
+import * as CliError from "effect/cli/CliError";
 import { FetchHttpClient } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -17,6 +18,23 @@ import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import { resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
+
+export const isLinuxIntegrationDisabled = HostProcess.Environment.pipe(
+  Effect.map((environment) => {
+    const raw = environment.T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION?.trim().toLowerCase();
+    return raw === "1" || raw === "true" || raw === "yes" || raw === "on" || raw === "y";
+  }),
+);
+
+export const requireUnmanagedService = Effect.gen(function* () {
+  if (yield* isLinuxIntegrationDisabled) {
+    return yield* new CliError.UserError({
+      cause: "managed installation",
+      userMessage:
+        "Refusing unmanaged service changes while T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION is enabled: this M3 Code installation is managed externally. Use your system configuration or package manager instead.",
+    });
+  }
+});
 
 export const layer = (config: ServerConfig.ServerConfig["Service"]) =>
   BootService.layer({
@@ -235,6 +253,11 @@ const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(
   return yield* run.pipe(Effect.provide(Layer.merge(layer(config), ServerConfig.layer(config))));
 });
 
+const runServiceMutation = <A, E, R>(
+  flags: Parameters<typeof runServiceCommand>[0],
+  run: Effect.Effect<A, E, R>,
+) => requireUnmanagedService.pipe(Effect.andThen(runServiceCommand(flags, run)));
+
 const serviceReconcileFlags = {
   ...projectLocationFlags,
   allowDowngrade: Flag.Boolean("allow-downgrade").pipe(
@@ -248,7 +271,7 @@ const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pip
     "Install M3 Code as a background service for this user. `t3 up` also chooses how your other devices reach it.",
   ),
   Command.withHandler((flags) =>
-    runServiceCommand(
+    runServiceMutation(
       flags,
       Effect.gen(function* () {
         const result = yield* reconcileService({ allowDowngrade: flags.allowDowngrade });
@@ -272,7 +295,7 @@ const serviceUpdateCommand = Command.make("update", serviceReconcileFlags).pipe(
   Command.withDescription("Deprecated. Run `t3 update` to move to a newer release."),
   Command.unlisted,
   Command.withHandler((flags) =>
-    runServiceCommand(
+    runServiceMutation(
       flags,
       Effect.gen(function* () {
         yield* Console.log(
@@ -296,7 +319,7 @@ const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe
     "Restart the background service. Picks up a version installed by `t3 update` that was not restarted at the time.",
   ),
   Command.withHandler((flags) =>
-    runServiceCommand(
+    runServiceMutation(
       flags,
       Effect.gen(function* () {
         const service = yield* BootService.BootService;
@@ -321,7 +344,7 @@ const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe
 const serviceUninstallCommand = Command.make("uninstall", projectLocationFlags).pipe(
   Command.withDescription("Stop and remove the M3 Code background service."),
   Command.withHandler((flags) =>
-    runServiceCommand(
+    runServiceMutation(
       flags,
       Effect.gen(function* () {
         const service = yield* BootService.BootService;
@@ -397,6 +420,7 @@ const serviceProtectCommand = Command.make("protect", {
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      yield* requireUnmanagedService;
       const unsupported = "Service protection needs Linux with systemd.";
       if ((yield* HostProcess.Platform) !== "linux") return yield* Console.log(unsupported);
       // Before resolving config, which creates T3 directories that root would then own.

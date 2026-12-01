@@ -159,6 +159,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
     return;
   }
   if (selected.includes("database")) {
+    yield* CliService.requireUnmanagedService;
     const service = yield* BootService.BootService;
     yield* Console.log("\nReclaiming database space. Each step is shown as it starts.");
     const startedAt = yield* Clock.monotonicTimeNanos;

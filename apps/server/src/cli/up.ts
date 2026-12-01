@@ -489,7 +489,11 @@ export const upCommand = Command.make("up", {
     { command: "t3 up --yes", description: "Take the defaults with no questions." },
     { command: "t3 status --json", description: "Read the settings from a script." },
   ]),
-  Command.withHandler((flags) => runCloudCommand(flags, setUp(flags), { quietLogs: true })),
+  Command.withHandler((flags) =>
+    CliService.requireUnmanagedService.pipe(
+      Effect.andThen(runCloudCommand(flags, setUp(flags), { quietLogs: true })),
+    ),
+  ),
 );
 
 export const connectCommand = Command.make("connect", {
@@ -498,10 +502,14 @@ export const connectCommand = Command.make("connect", {
 }).pipe(
   Command.withDescription("Set up T3 Connect for this machine. Same as `t3 up --connect`."),
   Command.withHandler((flags) =>
-    runCloudCommand(
-      flags,
-      setUp({ ...flags, connect: Option.some(true), lan: Option.none(), yes: false }),
-      { quietLogs: true },
+    CliService.requireUnmanagedService.pipe(
+      Effect.andThen(
+        runCloudCommand(
+          flags,
+          setUp({ ...flags, connect: Option.some(true), lan: Option.none(), yes: false }),
+          { quietLogs: true },
+        ),
+      ),
     ),
   ),
   Command.withSubcommands(connectSubcommands),

@@ -20,6 +20,7 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import { GNOME_CAPTURE_UUID } from "../snapShot/gnomeCaptureBundle.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
+import { disableLinuxIntegration } from "./DesktopConfig.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
@@ -418,6 +419,16 @@ export const make = Effect.gen(function* () {
   });
 
   const buildPlan = Effect.gen(function* () {
+    if (
+      yield* disableLinuxIntegration.pipe(
+        Effect.mapError((error) => new DesktopUninstallError({ message: error.message })),
+      )
+    ) {
+      return yield* new DesktopUninstallError({
+        message:
+          "Uninstall is disabled because this installation is managed externally (T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION).",
+      });
+    }
     const userDataPath = yield* appIdentity.resolveUserDataPath.pipe(
       Effect.mapError((error) => new DesktopUninstallError({ message: error.message })),
     );

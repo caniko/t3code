@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -60,6 +61,53 @@ function makeTestService(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands", (it) => {
+  it.effect.each([
+    { args: ["install"] },
+    { args: ["uninstall"] },
+    { args: ["restart"] },
+    { args: ["update"] },
+    { args: ["protect", "--yes"] },
+    { args: ["protect", "--undo", "--yes"] },
+  ])("refuses managed service $args before creating state or touching systemd", ({ args }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "m3-managed-service-" });
+      const baseDir = `${home}/absent`;
+      const configDir = `${home}/config`;
+      const spawn = vi.fn(() => Effect.die("unexpected process spawn"));
+      const serviceLayer = vi.spyOn(BootService, "layer");
+      const env = {
+        T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION: "1",
+        XDG_CONFIG_HOME: configDir,
+      };
+
+      const error = yield* Command.runWith(serviceCommand, { version: packageJson.version })([
+        ...args,
+        "--base-dir",
+        baseDir,
+      ]).pipe(
+        Effect.provideService(HostProcess.Environment, env),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.UserId, 1000),
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(spawn),
+        ),
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+        Effect.flip,
+      );
+
+      expect(error).toMatchObject({
+        _tag: "UserError",
+        userMessage: expect.stringContaining("managed externally"),
+      });
+      expect(serviceLayer).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+      expect(yield* fs.readDirectory(home)).toEqual([]);
+    }),
+  );
+
   it.effect.each(
     (["install", "update"] as const).flatMap((command) => [
       {

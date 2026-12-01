@@ -434,6 +434,12 @@ export const uninstallCommand = Command.make("uninstall", {
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      if (yield* CliService.isLinuxIntegrationDisabled) {
+        return yield* new CliUninstallError({
+          reason:
+            "Refusing unmanaged uninstall while T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION is enabled: this M3 Code installation is managed externally (for example by Nix or Home Manager) and coexists with T3 Code. Remove the package through your package manager instead.",
+        });
+      }
       const logLevel = yield* GlobalFlag.LogLevel;
       const config = yield* resolveCliAuthConfig(flags, logLevel);
       return yield* runUninstall({
@@ -452,23 +458,11 @@ const logOtherHomeService = (plan: UninstallPlan) =>
         `The M3 Code service serves ${plan.otherHomeService}, so it was not removed. Pass \`${BootService.formatBootServiceBaseDirOption(plan.otherHomeService)}\` to remove it.`,
       );
 
-function isLinuxIntegrationDisabled(env: Readonly<Record<string, string | undefined>>): boolean {
-  const raw = env.T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION?.trim().toLowerCase();
-  return raw === "1" || raw === "true" || raw === "yes" || raw === "on" || raw === "y";
-}
-
 const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
   readonly baseDir: string;
   readonly complete: boolean;
   readonly assumeYes: boolean;
 }) {
-  const environment = yield* HostProcess.Environment;
-  if (isLinuxIntegrationDisabled(environment)) {
-    return yield* new CliUninstallError({
-      reason:
-        "Refusing unmanaged uninstall while T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION is enabled: this M3 Code installation is managed externally (for example by Nix or Home Manager) and coexists with T3 Code. Remove the package through your package manager instead.",
-    });
-  }
   const fs = yield* FileSystem.FileSystem;
   const platform = yield* HostProcess.Platform;
   const service = yield* BootService.BootService;
@@ -576,6 +570,7 @@ const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
   if (dirToRemove !== undefined) {
     // Windows refuses to unlink this running executable; a detached shell removes it after exit.
     if (platform === "win32") {
+      const environment = yield* HostProcess.Environment;
       const notScheduled = () =>
         new CliUninstallError({
           reason: `Could not schedule removal of ${dirToRemove}. Delete it yourself once this window is closed.`,

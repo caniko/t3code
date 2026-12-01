@@ -258,7 +258,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
           prefix: "m3-uninstall-guarded-home-",
         });
         const baseDir = path.join(homeDir, ".local", "share", "m3code-native");
-        const m3Userdata = path.join(baseDir, "userdata", "statev2.sqlite");
         const m3Cache = path.join(homeDir, ".cache", "m3code", "cache.bin");
         const m3DesktopShim = path.join(homeDir, ".local", "bin", "m3");
         const m3UrlHandler = path.join(
@@ -280,7 +279,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
         );
 
         const files: ReadonlyArray<readonly [string, string]> = [
-          [m3Userdata, "m3-sqlite"],
           [m3Cache, "m3-cache"],
           [
             m3DesktopShim,
@@ -297,6 +295,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
           yield* fs.makeDirectory(path.dirname(file), { recursive: true });
           yield* fs.writeFileString(file, content);
         }
+        assert.isFalse(yield* fs.exists(baseDir));
 
         vi.spyOn(BootService, "layer").mockReturnValue(
           Layer.succeed(
@@ -336,6 +335,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
           assert.include(String(result.failure), "T3CODE_DESKTOP_DISABLE_LINUX_INTEGRATION");
           assert.include(String(result.failure), "T3 Code");
         }
+        assert.isFalse(yield* fs.exists(baseDir));
         for (const [file, expected] of files) {
           assert.isTrue(yield* fs.exists(file), `expected ${file} to remain untouched`);
           assert.equal(yield* fs.readFileString(file), expected);
