@@ -8354,6 +8354,7 @@ describe("AcpAdapterV2", () => {
       );
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let firstSessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      const firstPromptStarted = yield* Deferred.make<void>();
       const firstPromptGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
       const firstPromptCallbackDone = yield* Deferred.make<void>();
       const replacementPromptText = yield* Deferred.make<string>();
@@ -8379,7 +8380,10 @@ describe("AcpAdapterV2", () => {
                       Effect.sync(() => {
                         firstSessionUpdate = handler;
                       }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-                    prompt: () => Deferred.await(firstPromptGate),
+                    prompt: () =>
+                      Deferred.succeed(firstPromptStarted, undefined).pipe(
+                        Effect.andThen(Deferred.await(firstPromptGate)),
+                      ),
                   }
                 : {
                     ...runtime,
@@ -8431,6 +8435,7 @@ describe("AcpAdapterV2", () => {
       if (firstSessionUpdate === undefined) {
         return yield* Effect.die("the first runtime's session handler must be wired");
       }
+      yield* Deferred.await(firstPromptStarted);
       // The agent goes idle while its prompt RPC is still open, which ends the turn.
       yield* firstSessionUpdate({
         sessionId: "mock-session-1",

@@ -29,6 +29,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import type * as AcpSchema from "effect-acp/compat";
 import * as AcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -125,6 +126,24 @@ export type AntigravityDriverEnv =
   | ModelCatalog.ModelCatalog
   | Path.Path
   | ProviderEventLoggers.ProviderEventLoggers;
+
+const decodeNativeGrant = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      auth_method: Schema.optional(Schema.String),
+      token: Schema.Struct({ refresh_token: Schema.NonEmptyString }),
+    }),
+  ),
+);
+const decodeLegacyGrant = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      client_id: Schema.optional(Schema.String),
+      refresh_token: Schema.NonEmptyString,
+      project_id: Schema.optional(Schema.String),
+    }),
+  ),
+);
 
 export const AntigravityDriver: ProviderDriver<
   AntigravitySettings,
@@ -599,54 +618,40 @@ export const AntigravityDriver: ProviderDriver<
           ),
         );
     // Fingerprint only the stable refresh grant so agy's own access-token rewrites never trigger a probe reload.
-    const readSavedCredentialGrant = Effect.gen(function* () {
-      const readOptional = (filePath: string) =>
-        fileSystem.exists(filePath).pipe(
-          Effect.flatMap((exists) =>
-            exists
-              ? fileSystem
-                  .readFileString(filePath)
-                  .pipe(Effect.orElseSucceed((): string | undefined => ""))
-              : Effect.succeed(undefined),
-          ),
-          Effect.orElseSucceed((): string | undefined => undefined),
-        );
-      const nativeText = yield* readOptional(nativeTokenPath);
-      if (nativeText !== undefined) {
-        try {
-          const parsed = JSON.parse(nativeText) as {
-            auth_method?: unknown;
-            token?: { refresh_token?: unknown };
-          };
-          if (typeof parsed.token?.refresh_token === "string" && parsed.token.refresh_token) {
-            const method = typeof parsed.auth_method === "string" ? parsed.auth_method : "";
-            return yield* hashGrant(`native\0${method}\0${parsed.token.refresh_token}`);
-          }
-        } catch {
-          // Keep synthetic/non-JSON fixtures treated as present.
+    const readSavedCredentialGrant = Effect.fn("AntigravityDriver.readSavedCredentialGrant")(
+      function* () {
+        const readOptional = (filePath: string) =>
+          fileSystem.exists(filePath).pipe(
+            Effect.flatMap((exists) =>
+              exists
+                ? fileSystem
+                    .readFileString(filePath)
+                    .pipe(Effect.orElseSucceed((): string | undefined => ""))
+                : Effect.undefined,
+            ),
+            Effect.orElseSucceed((): string | undefined => undefined),
+          );
+        const nativeText = yield* readOptional(nativeTokenPath);
+        if (nativeText !== undefined) {
+          const grant = decodeNativeGrant(nativeText);
+          return yield* hashGrant(
+            Option.isSome(grant)
+              ? `native\0${grant.value.auth_method ?? ""}\0${grant.value.token.refresh_token}`
+              : "native\0present",
+          );
         }
-        return yield* hashGrant("native\0present");
-      }
-      const legacyText = yield* readOptional(legacyTokenPath);
-      if (legacyText !== undefined) {
-        try {
-          const parsed = JSON.parse(legacyText) as {
-            client_id?: unknown;
-            refresh_token?: unknown;
-            project_id?: unknown;
-          };
-          if (typeof parsed.refresh_token === "string" && parsed.refresh_token) {
-            const client = typeof parsed.client_id === "string" ? parsed.client_id : "";
-            const project = typeof parsed.project_id === "string" ? parsed.project_id : "";
-            return yield* hashGrant(`legacy\0${client}\0${parsed.refresh_token}\0${project}`);
-          }
-        } catch {
-          // Keep synthetic/non-JSON fixtures treated as present.
+        const legacyText = yield* readOptional(legacyTokenPath);
+        if (legacyText !== undefined) {
+          const grant = decodeLegacyGrant(legacyText);
+          return yield* hashGrant(
+            Option.isSome(grant)
+              ? `legacy\0${grant.value.client_id ?? ""}\0${grant.value.refresh_token}\0${grant.value.project_id ?? ""}`
+              : "legacy\0present",
+          );
         }
-        return yield* hashGrant("legacy\0present");
-      }
-      return undefined;
-    });
+        return undefined;
+      },
+    );
     const credentialRefresh = yield* FiberHandle.make();
     let observedGrant: string | undefined;
     let driverReady = false;
@@ -656,7 +661,7 @@ export const AntigravityDriver: ProviderDriver<
       makeRuntime: makeDisposableRuntime,
       // A new sign-in may be another account; drop any in-flight quota read first.
       onAuthenticated: (started, runtime) =>
-        readSavedCredentialGrant.pipe(
+        readSavedCredentialGrant().pipe(
           Effect.tap((grant) =>
             Effect.sync(() => {
               observedGrant = grant;
@@ -665,7 +670,8 @@ export const AntigravityDriver: ProviderDriver<
           Effect.andThen(Effect.suspend(() => provider.onSignedIn)),
           Effect.andThen(publishCatalog(started, runtime)),
         ),
-      onSignedOut: fileSystem.remove(legacyTokenPath, { force: true }).pipe(
+      onSignedOut: FiberHandle.clear(credentialRefresh).pipe(
+        Effect.andThen(fileSystem.remove(legacyTokenPath, { force: true })),
         Effect.ignore,
         Effect.andThen(
           Effect.sync(() => {
@@ -681,66 +687,72 @@ export const AntigravityDriver: ProviderDriver<
     // The probe must not spawn. The agent is a PyInstaller one-file bundle
     // that unpacks about 1 GB per launch, and the health check runs every
     // minute.
-    const probe = Effect.gen(function* () {
-      yield* modelCatalog.refreshInBackground;
-      if (authConfigIssue !== null) {
-        return yield* new ProviderSetupError({
-          instanceId,
-          operation: "configure",
-          detail: authConfigIssue,
-        });
-      }
-      const executable = yield* installation.resolve(settings.binaryPath, processEnvironment).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProviderSetupError({
-              instanceId,
-              operation: "resolve",
-              detail: cause.detail,
-              cause,
-            }),
-        ),
-      );
-      if (driverReady && enabled && antigravityAuthUsesBrowser(auth.authMethod)) {
-        const nextGrant = yield* readSavedCredentialGrant;
-        if (nextGrant !== observedGrant) {
-          const previous = observedGrant;
-          observedGrant = nextGrant;
-          if (nextGrant === undefined) {
-            if (previous !== undefined) {
+    const probe: Effect.Effect<AcpSchema.InitializeResponse, ProviderSetupError> = Effect.gen(
+      function* () {
+        yield* modelCatalog.refreshInBackground;
+        if (authConfigIssue !== null) {
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation: "configure",
+            detail: authConfigIssue,
+          });
+        }
+        const executable = yield* installation
+          .resolve(settings.binaryPath, processEnvironment)
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderSetupError({
+                  instanceId,
+                  operation: "resolve",
+                  detail: cause.detail,
+                  cause,
+                }),
+            ),
+          );
+        if (driverReady && enabled && antigravityAuthUsesBrowser(auth.authMethod)) {
+          const nextGrant = yield* readSavedCredentialGrant();
+          if (nextGrant !== observedGrant) {
+            const previous = observedGrant;
+            observedGrant = nextGrant;
+            if (nextGrant === undefined) {
+              if (previous !== undefined) {
+                yield* FiberHandle.clear(credentialRefresh);
+                yield* provider.onSignedOut;
+              }
+            } else {
               yield* FiberHandle.clear(credentialRefresh);
-              yield* provider.onSignedOut;
-            }
-          } else {
-            yield* FiberHandle.clear(credentialRefresh);
-            yield* provider.invalidateUsage;
-            yield* FiberHandle.run(
-              credentialRefresh,
-              refreshModels().pipe(
-                Effect.catch(() =>
-                  Effect.logWarning("Antigravity could not reload models after credential change."),
+              yield* provider.invalidateUsage;
+              yield* FiberHandle.run(
+                credentialRefresh,
+                refreshModels().pipe(
+                  Effect.catch(() =>
+                    Effect.logWarning(
+                      "Antigravity could not reload models after credential change.",
+                    ),
+                  ),
                 ),
-              ),
-              { startImmediately: false },
-            );
+                { startImmediately: false },
+              );
+            }
           }
         }
-      }
-      return {
-        protocolVersion: 1,
-        agentCapabilities: {
-          loadSession: true,
-          promptCapabilities: { image: true, audio: true, embeddedContext: true },
-          sessionCapabilities: { list: {}, resume: {} },
-        },
-        authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
-        agentInfo: {
-          name: "antigravity-acp",
-          title: "Google Antigravity",
-          version: executable.version ?? "unknown",
-        },
-      };
-    });
+        return {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            promptCapabilities: { image: true, audio: true, embeddedContext: true },
+            sessionCapabilities: { list: {}, resume: {} },
+          },
+          authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
+          agentInfo: {
+            name: "antigravity-acp",
+            title: "Google Antigravity",
+            version: executable.version ?? "unknown",
+          },
+        };
+      },
+    );
 
     const usage = yield* makeAntigravityUsageProbe({
       profileDirectory,
@@ -891,7 +903,7 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     if (enabled && authConfigIssue === null) {
-      observedGrant = yield* readSavedCredentialGrant;
+      observedGrant = yield* readSavedCredentialGrant();
       driverReady = true;
       const signedIn = !antigravityAuthUsesBrowser(auth.authMethod) || observedGrant !== undefined;
       if (signedIn) {

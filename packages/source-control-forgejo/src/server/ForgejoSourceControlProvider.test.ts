@@ -3106,8 +3106,8 @@ it.effect("does not use a secondary fj login's auth status for the repository lo
       fjDiscoveryLayer({
         remoteUrl: "https://repo.example/team/project.git",
         logins: [
-          { name: "repo", url: "https://repo.example", user: "rejected", default: false },
-          { name: "other", url: "https://other.example", user: "valid", default: true },
+          { name: "repo", url: "https://repo.example", user: "rejected", default: "false" },
+          { name: "other", url: "https://other.example", user: "valid", default: "true" },
         ],
         authenticated: new Set(["https://other.example"]),
         accounts: { "https://other.example": "valid" },

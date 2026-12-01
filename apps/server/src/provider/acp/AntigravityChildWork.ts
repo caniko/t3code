@@ -1618,7 +1618,7 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         if (subagent?.state === "SUBAGENT_STATE_KILLED") continue;
         const directTaskId = `swarm:${childId}`;
         if (input.toolCallIds.includes(directTaskId)) {
-          atWork.add(directTaskId);
+          atWork.push({ childId, toolCallId: directTaskId, swarm: true });
         }
         for (const message of await readInbox(profileRoot, childId)) {
           const launch = detachedLaunchCall(message, input.rootSessionId);
