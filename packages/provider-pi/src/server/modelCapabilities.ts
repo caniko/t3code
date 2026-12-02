@@ -6,7 +6,8 @@ import {
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as Predicate from "effect/Predicate";
 
-// xhigh/max require per-model thinkingLevelMap opt-in; global advertising makes set_thinking_level fail.
+// Pi exposes per-model levels via thinkingLevelMap (xhigh/max require opt-in so set_thinking_level
+// does not fail globally); OMP exposes them via thinking.efforts.
 const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export type PiThinkingLevel = (typeof PI_THINKING_LEVELS)[number];
@@ -51,7 +52,10 @@ function thinkingDescriptor(
 ): ProviderOptionDescriptor | undefined {
   const levels = supportedPiThinkingLevelsFromModel(model);
   if (levels.length === 0) return undefined;
-  const defaultLevel = clampPiThinkingLevel(defaultThinkingLevel, levels);
+  const defaultLevel = clampPiThinkingLevel(
+    defaultThinkingLevel ?? thinkingDefaultLevelFromModel(model),
+    levels,
+  );
   return {
     id: "thinking",
     label: "Thinking",
@@ -116,12 +120,44 @@ function clampPiThinkingLevel(
 function supportedPiThinkingLevelsFromModel(model: unknown): ReadonlyArray<PiThinkingLevel> {
   if (recordField(model, "reasoning") !== true) return [];
   const thinkingLevelMap = thinkingLevelMapFromModel(model);
-  return PI_THINKING_LEVELS.filter((level) => {
-    const mapped = thinkingLevelMap?.[level];
-    if (mapped === null) return false;
-    if (level === "xhigh" || level === "max") return mapped !== undefined;
-    return true;
-  });
+  if (thinkingLevelMap !== undefined) {
+    return PI_THINKING_LEVELS.filter((level) => {
+      const mapped = thinkingLevelMap[level];
+      if (mapped === null) return false;
+      if (level === "xhigh" || level === "max") return mapped !== undefined;
+      return true;
+    });
+  }
+  const thinkingEfforts = thinkingEffortsFromModel(model);
+  if (thinkingEfforts !== undefined) {
+    return thinkingEfforts;
+  }
+  return PI_THINKING_LEVELS.filter((level) => level !== "xhigh" && level !== "max");
+}
+
+function thinkingEffortsFromModel(model: unknown): ReadonlyArray<PiThinkingLevel> | undefined {
+  const thinking = recordField(model, "thinking");
+  if (!Predicate.isObject(thinking)) return undefined;
+  const rawEfforts = thinking["efforts"];
+  if (!Array.isArray(rawEfforts)) return undefined;
+  const advertised = new Set<PiThinkingLevel>();
+  for (const effort of rawEfforts) {
+    if (typeof effort === "string" && isPiThinkingLevel(effort) && effort !== "off") {
+      advertised.add(effort);
+    }
+  }
+  if (advertised.size === 0) return undefined;
+  if (thinking["requiresEffort"] !== true) {
+    advertised.add("off");
+  }
+  return PI_THINKING_LEVELS.filter((level) => advertised.has(level));
+}
+
+function thinkingDefaultLevelFromModel(model: unknown): string | undefined {
+  const thinking = recordField(model, "thinking");
+  if (!Predicate.isObject(thinking)) return undefined;
+  const defaultLevel = thinking["defaultLevel"];
+  return typeof defaultLevel === "string" ? defaultLevel : undefined;
 }
 
 function thinkingLevelMapFromModel(model: unknown): Record<string, unknown> | undefined {
