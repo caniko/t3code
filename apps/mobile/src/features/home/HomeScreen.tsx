@@ -15,6 +15,7 @@ import {
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
+import type { ThreadListView } from "@t3tools/client-runtime/state/models";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
@@ -103,6 +104,7 @@ import { useFabScroll } from "./FabScrollContext";
 import { holdLaunchSplashForHomeRows, settleLaunchSplashHomeRows } from "./home-launch-splash";
 import { useWorkspaceTabs } from "../layout/workspace/WorkspaceTabsContext";
 import { ThreadListFilters } from "./ThreadListFilters";
+import { ListFilterMenu } from "../layout/workspace/ListFilterMenu";
 import { deriveHomeEmptyState } from "./home-empty-state";
 
 interface HomeScreenProps {
@@ -110,6 +112,9 @@ interface HomeScreenProps {
   readonly visible: boolean;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly threadListView: ThreadListView;
+  readonly onThreadListViewChange: (view: ThreadListView) => void;
+  readonly paperclipAttention: number;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly catalogState: WorkspaceState;
   readonly savedConnectionsById: Readonly<Record<string, SavedRemoteConnection>>;
@@ -379,7 +384,7 @@ export function HomeScreen(props: HomeScreenProps) {
   const [settledVisibleCount, setSettledVisibleCount] = useState(
     THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   );
-  const settledResetKey = `${props.selectedEnvironmentId ?? "all"}:${v2ProjectScopeKey ?? "all"}:${props.searchQuery.trim()}`;
+  const settledResetKey = `${props.threadListView}:${props.selectedEnvironmentId ?? "all"}:${v2ProjectScopeKey ?? "all"}:${props.searchQuery.trim()}`;
   const [lastSettledResetKey, setLastSettledResetKey] = useState(settledResetKey);
   if (lastSettledResetKey !== settledResetKey) {
     setLastSettledResetKey(settledResetKey);
@@ -419,6 +424,7 @@ export function HomeScreen(props: HomeScreenProps) {
     contentOnlyThreadKeys,
     olderSettledShelf,
   } = useThreadListV2({
+    filteredView: props.threadListView === "paperclip",
     threads: props.threads,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
@@ -629,11 +635,48 @@ export function HomeScreen(props: HomeScreenProps) {
       : (props.savedConnectionsById[props.selectedEnvironmentId]?.environmentLabel ??
         "this environment");
   const emptyState = deriveHomeEmptyState(props.catalogState, props.projects.length, m);
+  const paperclipLabel =
+    props.paperclipAttention > 0 ? `Paperclip (${props.paperclipAttention})` : "Paperclip";
+  const viewFilter = (
+    <View className="flex-row px-5 py-2">
+      <ListFilterMenu
+        label={
+          props.threadListView === "paperclip"
+            ? paperclipLabel
+            : `${props.threadListView === "threads" ? gt("Threads") : gt("All threads")}${props.paperclipAttention > 0 ? ` · ${paperclipLabel}` : ""}`
+        }
+        accessibilityLabel={gt("Thread list")}
+        active={props.threadListView !== "threads"}
+        actions={[
+          {
+            id: "threads",
+            title: gt("Threads"),
+            state: props.threadListView === "threads" ? "on" : "off",
+          },
+          {
+            id: "paperclip",
+            title: paperclipLabel,
+            state: props.threadListView === "paperclip" ? "on" : "off",
+          },
+          {
+            id: "all",
+            title: gt("All threads"),
+            state: props.threadListView === "all" ? "on" : "off",
+          },
+        ]}
+        onSelect={(id) => {
+          if (id === "threads" || id === "paperclip" || id === "all")
+            props.onThreadListViewChange(id);
+        }}
+      />
+    </View>
+  );
 
   if (!hasAnyThreads) {
     return (
       <View className={containerClassName}>
         <ScreenContent surface={sidebarSurface ? "drawer" : "screen"}>
+          {viewFilter}
           <View
             className={cn(
               "flex-1 items-center justify-center px-8",
@@ -683,6 +726,7 @@ export function HomeScreen(props: HomeScreenProps) {
   const v2ListHeader = (
     <>
       {listHeader}
+      {viewFilter}
       {Platform.OS === "ios" && workspace ? (
         <ThreadListFilters
           gutter={sidebarSurface ? 8 : 0}

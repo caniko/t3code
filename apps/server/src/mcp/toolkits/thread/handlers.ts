@@ -423,6 +423,15 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }
       let command: OrchestrationV2Command;
       switch (input.action) {
+        case "tag":
+        case "untag":
+          command = {
+            ...common,
+            type: "thread.tag.set",
+            tag: yield* required(input.tag, "tag"),
+            tagged: input.action === "tag",
+          };
+          break;
         case "snooze":
           if (input.snoozedUntil === undefined) {
             return yield* new OrchestratorMcpFailure({

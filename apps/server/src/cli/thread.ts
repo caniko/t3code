@@ -1,5 +1,6 @@
 import {
   NonNegativeInt,
+  OrchestrationV2DispatchCommandResult,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadReadResult,
@@ -8,6 +9,7 @@ import {
   ProjectId,
   RunId,
   ThreadId,
+  ThreadTag,
   TrimmedNonEmptyString,
   type OrchestratorMcpThreadDetail,
   type OrchestratorMcpThreadListItem,
@@ -926,6 +928,11 @@ const threadStartCommand = Command.make("start", {
     Flag.withDescription("Thread title. Defaults to the message's first line."),
     Flag.optional,
   ),
+  tag: Flag.String("tag").pipe(
+    Flag.withSchema(ThreadTag),
+    Flag.withDescription("Tag to apply at creation. Repeat for more tags."),
+    Flag.atLeast(0),
+  ),
   generateTitle: Flag.Boolean("generate-title").pipe(
     Flag.withDescription(
       "Generate the thread's title from the message. Until it's ready, the thread shows --title or the first line.",
@@ -979,6 +986,7 @@ const threadStartCommand = Command.make("start", {
             {
               projectId: project.id,
               title,
+              ...(flags.tag.length === 0 ? {} : { tags: flags.tag }),
               ...(flags.generateTitle ? { generateTitle: true } : {}),
               message,
               ...output,
@@ -1110,6 +1118,33 @@ const threadShowCommand = Command.make("show", {
   ),
 );
 
+const threadTagCommand = Command.make("tag", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  tag: Argument.String("tag").pipe(Argument.withSchema(ThreadTag)),
+  remove: Flag.Boolean("remove").pipe(
+    Flag.withDescription("Remove the tag instead."),
+    Flag.withDefault(false),
+  ),
+}).pipe(
+  Command.withDescription("Add or remove a tag on an existing thread."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      yield* withThreadTools(
+        flags,
+        Effect.fn("cli.thread.tag")(function* (tools) {
+          yield* tools.call(
+            "t3_thread_organize",
+            { threadId, action: flags.remove ? "untag" : "tag", tag: flags.tag },
+            OrchestrationV2DispatchCommandResult,
+          );
+        }),
+      );
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 export const threadCommand = Command.make("thread").pipe(
   Command.withDescription("Start, message, and read threads on the running server."),
   Command.withSubcommands([
@@ -1117,5 +1152,6 @@ export const threadCommand = Command.make("thread").pipe(
     threadStartCommand,
     threadSendCommand,
     threadShowCommand,
+    threadTagCommand,
   ]),
 );

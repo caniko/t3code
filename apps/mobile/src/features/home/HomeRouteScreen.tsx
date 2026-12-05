@@ -8,6 +8,11 @@ import { Platform } from "react-native";
 import { useGT, useMessages } from "gt-react-native";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import {
+  paperclipNeedsAttention,
+  threadInListView,
+  type ThreadListView,
+} from "@t3tools/client-runtime/state/models";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 
 import { useProjects } from "../../state/entities";
@@ -55,6 +60,14 @@ export function HomeRouteScreen() {
   const threads = useLaunchingThreads(
     useAtomValueWhileVisible(steadyNavigationThreadShellsAtom, visible),
   );
+  const [threadListView, setThreadListView] = useState<ThreadListView>("threads");
+  const paperclipAttention = threads.filter(
+    (thread) => thread.archivedAt === null && paperclipNeedsAttention(thread),
+  ).length;
+  const viewThreads =
+    threadListView === "all"
+      ? threads
+      : threads.filter((thread) => threadInListView(thread, threadListView));
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
   const { savedConnectionsById } = useSavedRemoteConnections();
   const navigation = useNavigation();
@@ -223,7 +236,7 @@ export function HomeRouteScreen() {
             });
           }}
           onStartNewTask={startNewTask}
-          pendingTasks={pendingTasks}
+          pendingTasks={threadListView === "paperclip" ? [] : pendingTasks}
           projectGroupingMode={listOptions.projectGroupingMode}
           projects={projects}
           projectSortOrder={listOptions.projectSortOrder}
@@ -231,7 +244,10 @@ export function HomeRouteScreen() {
           searchQuery={searchQuery}
           selectedEnvironmentId={selectedEnvironmentId}
           selectedProjectKey={selectedProjectKey}
-          threads={threads}
+          threads={viewThreads}
+          threadListView={threadListView}
+          onThreadListViewChange={setThreadListView}
+          paperclipAttention={paperclipAttention}
           visible={visible}
         />
         <ThreadUndoNotice visible={visible} />

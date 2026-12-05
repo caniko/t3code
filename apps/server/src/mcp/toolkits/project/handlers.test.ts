@@ -212,6 +212,7 @@ it.effect(
         defaultRuntimeMode: RuntimeMode,
         params: {
           readonly title: string;
+          readonly tags?: ReadonlyArray<string>;
           readonly generateTitle?: boolean;
           readonly message?: string;
           readonly runtimeMode?: RuntimeMode;
@@ -246,6 +247,7 @@ it.effect(
 
       const belowCeiling = yield* launchWith("full-access", "approval-required", {
         title: "Fix",
+        tags: ["paperclip"],
         message: "Fix the bug",
       });
       expect(belowCeiling.result).toMatchObject({
@@ -257,6 +259,7 @@ it.effect(
       expect(belowCeiling.launched[0]?.initialMessage?.senderThreadId).toBeUndefined();
       expect(belowCeiling.launched[0]?.generateTitle).toBeUndefined();
       expect(belowCeiling.launched[0]?.titleRenamed).toBe(true);
+      expect(belowCeiling.launched[0]?.tags).toEqual(["paperclip"]);
 
       const titled = yield* launchWith("full-access", "full-access", {
         title: "Fix",

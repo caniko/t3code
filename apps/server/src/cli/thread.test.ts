@@ -151,6 +151,43 @@ it.effect("list includes delegated threads across pages and still leaves out sub
   ),
 );
 
+it.effect("tags and untags existing threads by id without starting a run", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-tag-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const call = vi.fn(() => Effect.succeed({ structuredContent: { sequence: 1 } }));
+    using _session = vi
+      .spyOn(McpBridge, "mcpToolSession")
+      .mockReturnValue(Effect.succeed({ call }));
+    const run = Command.runWith(threadCommand, { version: "0.0.0" });
+    const args = ["tag", "--base-dir", baseDir, threadId, " paperclip "];
+    yield* run(args);
+    yield* run([...args, "--remove"]);
+    assert.deepStrictEqual(call.mock.calls, [
+      ["t3_thread_organize", { threadId, action: "tag", tag: "paperclip" }],
+      ["t3_thread_organize", { threadId, action: "untag", tag: "paperclip" }],
+    ]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
 it.effect(
   "start resolves home-relative project paths while preserving ids and relative paths",
   () =>
@@ -181,6 +218,7 @@ it.effect(
           port: 3_773,
         }),
       });
+      const launchedTags: unknown[] = [];
       using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
         Effect.succeed({
           call: (tool, args) => {
@@ -188,6 +226,7 @@ it.effect(
               case "t3_project_list":
                 return Effect.succeed({ structuredContent: { projects, nextCursor: null } });
               case "t3_thread_launch":
+                launchedTags.push(args.tags);
                 return Effect.succeed({
                   structuredContent: { threadId, projectId: args.projectId, runId: null },
                 });
@@ -216,6 +255,7 @@ it.effect(
           "--json",
           "--base-dir",
           baseDir,
+          ...(identifier === "~" ? ["--tag", " paperclip ", "--tag", "operations"] : []),
         ]).pipe(
           Effect.provideService(HostProcess.HomeDirectory, home),
           Effect.provideService(HostProcess.WorkingDirectory, cwd),
@@ -224,6 +264,10 @@ it.effect(
           (yield* TestConsole.logLines).at(-1),
           JSON.stringify({ threadId, projectId: expectedProjectId, runId: null }),
           identifier,
+        );
+        assert.deepStrictEqual(
+          launchedTags.at(-1),
+          identifier === "~" ? ["paperclip", "operations"] : undefined,
         );
       }
     }).pipe(

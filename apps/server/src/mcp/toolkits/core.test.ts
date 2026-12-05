@@ -690,6 +690,22 @@ it.effect("a client caller targets any thread within its ceiling and cannot act 
     expect(pinned.isError).toBe(false);
     expect(pinned.structuredContent).toMatchObject({ sequence: 7 });
 
+    for (const action of ["tag", "untag"] as const) {
+      const updated = yield* call(
+        "t3_thread_organize",
+        { action, tag: " paperclip ", threadId: "other-project-thread" },
+        clientScope("auto"),
+      );
+      expect(updated.structuredContent).toEqual({ sequence: action === "tag" ? 8 : 9 });
+    }
+
+    const missingTag = yield* call(
+      "t3_thread_organize",
+      { action: "tag", threadId: "other-project-thread" },
+      clientScope("auto"),
+    );
+    expect(declaredFailure(missingTag)).toMatchObject({ code: "invalid_request" });
+
     const aboveCeiling = yield* call(
       "t3_thread_organize",
       { action: "pin", threadId: "other-project-thread" },
@@ -725,7 +741,16 @@ it.effect("a client caller targets any thread within its ceiling and cannot act 
                 },
               } as never),
             listActiveShellIndex: () => Effect.succeed([]),
-            dispatch: () => Effect.succeed({ sequence: 7, storedEvents: [] }),
+            dispatch: (command) =>
+              Effect.succeed({
+                sequence:
+                  command.type === "thread.tag.set" && command.tag === "paperclip"
+                    ? command.tagged
+                      ? 8
+                      : 9
+                    : 7,
+                storedEvents: [],
+              }),
           }),
         ),
       ),

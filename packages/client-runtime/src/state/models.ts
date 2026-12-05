@@ -221,6 +221,30 @@ export interface EnvironmentThreadShell {
   readonly source: OrchestrationV2ThreadShell;
 }
 
+export type ThreadListView = "threads" | "paperclip" | "all";
+
+export function threadInListView(
+  thread: Pick<EnvironmentThreadShell, "source">,
+  view: ThreadListView,
+): boolean {
+  const paperclip = thread.source.tags?.includes("paperclip") === true;
+  return view === "all" || (view === "paperclip" ? paperclip : !paperclip);
+}
+
+export function paperclipNeedsAttention(
+  thread: Pick<
+    EnvironmentThreadShell,
+    "source" | "hasPendingApprovals" | "hasPendingUserInput" | "pendingSubagentRequest"
+  >,
+): boolean {
+  return (
+    threadInListView(thread, "paperclip") &&
+    (thread.hasPendingApprovals ||
+      thread.hasPendingUserInput ||
+      thread.pendingSubagentRequest != null)
+  );
+}
+
 function iso(value: DateTime.Utc): string {
   return DateTime.formatIso(value);
 }

@@ -2343,6 +2343,25 @@ it.effect("an agent's launch never starts work above the modes it asks for", () 
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect(
+  "publishes launch tags on the created thread shell before it can appear in the sidebar",
+  () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launch = launchInput({
+        command: "command:launch:tags",
+        thread: "thread:launch:tags",
+      });
+      const { threadId } = yield* launches.launch({ ...launch, tags: ["paperclip", "paperclip"] });
+      yield* launches.launch({ ...launch, tags: ["other"] });
+      const shell = yield* threads.getThreadShell(threadId);
+      assert.deepEqual(shell?.tags, ["paperclip"]);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
 it.effect("rejects a server-allocated launch replay with a mismatching thread id", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {

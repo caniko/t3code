@@ -61,6 +61,25 @@ function makeHarness(environmentIds: ReadonlyArray<EnvironmentId> = [environment
 }
 
 describe("v2 thread shell lists", () => {
+  it("updates quiet list tags without changing point reads", () => {
+    const { registry, threads, snapshotAtom } = makeHarness();
+    const snapshot = { ...v2ShellSnapshot, threads: [{ ...v2ThreadShell, tags: [] }] };
+    registry.set(snapshotAtom(environmentId), snapshot);
+    const dispose = registry.mount(threads.quietThreadShellsAtom);
+    expect(registry.get(threads.quietThreadShellsAtom)[0]?.source.tags).toEqual([]);
+    registry.set(snapshotAtom(environmentId), {
+      ...snapshot,
+      threads: [{ ...v2ThreadShell, tags: ["paperclip"] }],
+    });
+    expect(registry.get(threads.quietThreadShellsAtom)[0]?.source.tags).toEqual(["paperclip"]);
+    expect(
+      registry.get(threads.threadShellAtom({ environmentId, threadId: v2ThreadShell.id }))?.source
+        .tags,
+    ).toEqual(["paperclip"]);
+    dispose();
+    registry.dispose();
+  });
+
   it("builds no child index while no child asks for input", () => {
     const { registry, threads, snapshotAtom } = makeHarness();
     let parentIdReads = 0;

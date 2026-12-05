@@ -47,8 +47,11 @@ import {
 import { foldSearchQuery, rankMessageMatches } from "@t3tools/shared/paletteSearch";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
+  paperclipNeedsAttention,
+  threadInListView,
   threadRuntimeCanArchive,
   type EnvironmentThreadShell,
+  type ThreadListView,
 } from "@t3tools/client-runtime/state/models";
 import {
   parseScopedThreadKey,
@@ -438,6 +441,7 @@ function useSidebarThreads(input: {
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly threads: readonly EnvironmentThreadShell[];
+  readonly allThreads: readonly EnvironmentThreadShell[];
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly routeRowThreadKey: string | null;
   readonly departingThreadKey: string | null;
@@ -519,9 +523,24 @@ function useSidebarThreads(input: {
     visibleCount: settledVisibleCount,
   });
   const listedSettledThreads = settledThreads.filter(olderSettledShelf.isListed);
-  useOlderSettledShelfGrowth(olderSettledShelf, listedSettledThreads);
+  const growthSettledThreads =
+    input.allThreads === threads
+      ? listedSettledThreads
+      : partitionSidebarThreads({
+          threads: input.allThreads,
+          scopedProjectKeys,
+          delegatedUnderParent,
+          serverConfigs,
+          connectedEnvironmentIds,
+          optimisticDrop,
+          workingShelfEnabled,
+          sortActiveBySend: folderGroups !== null,
+          clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
+        }).settledThreads.filter(olderSettledShelf.isListed);
+  useOlderSettledShelfGrowth(olderSettledShelf, growthSettledThreads);
   const settledCount =
-    settledThreads.length + olderSettledShelf.unloadedCount(partition.visibleThreads);
+    settledThreads.length +
+    (input.allThreads === threads ? olderSettledShelf.unloadedCount(partition.visibleThreads) : 0);
   const visibleSettledThreads = (() => {
     const visible = listedSettledThreads.slice(0, settledVisibleCount);
     if (
@@ -1144,11 +1163,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ),
         );
   const threads = useQuietThreadShells();
+  const [threadListView, setThreadListView] = useState<ThreadListView>("threads");
+  const paperclipAttention = threads.filter(
+    (thread) => thread.archivedAt === null && paperclipNeedsAttention(thread),
+  ).length;
+  const viewThreads =
+    threadListView === "all"
+      ? threads
+      : threads.filter((thread) => threadInListView(thread, threadListView));
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const listedThreads =
     promotingDraftThreadKeys.length === 0
-      ? threads
-      : threads.map((thread) =>
+      ? viewThreads
+      : viewThreads.map((thread) =>
           promotingDraftThreadKeys.includes(threadShellKey(thread))
             ? asLaunchingThread(thread)
             : thread,
@@ -1391,6 +1418,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     connectedEnvironmentIds,
     optimisticDrop,
     threads: listedThreads,
+    allThreads: threads,
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
@@ -3364,6 +3392,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               activeSearchResultIndex={activeSearchResultIndex}
               onClearSearch={clearThreadSearch}
             />
+            <div className="flex gap-1 px-2">
+              {(["threads", "paperclip", "all"] as const).map((view) => (
+                <Button
+                  key={view}
+                  size="sm"
+                  variant={threadListView === view ? "secondary" : "ghost"}
+                  aria-pressed={threadListView === view}
+                  onClick={() => setThreadListView(view)}
+                >
+                  {view === "threads"
+                    ? gt("Threads")
+                    : view === "paperclip"
+                      ? gt("Paperclip")
+                      : gt("All threads")}
+                  {view === "paperclip" && paperclipAttention > 0
+                    ? ` (${paperclipAttention})`
+                    : null}
+                </Button>
+              ))}
+            </div>
           </SidebarGroup>
         }
       >

@@ -264,6 +264,62 @@ function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShel
   });
 }
 
+describe("sidebar thread views", () => {
+  it("keeps Paperclip out of Threads, surfaces its requests, and includes it in All threads", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    const web = project("web");
+    const ordinary = threadShell(web.id, 0);
+    const automation = threadShell(web.id, 1);
+    vi.mocked(useProjects).mockReturnValue([web]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      ordinary,
+      {
+        ...automation,
+        hasPendingApprovals: true,
+        source: { ...automation.source, tags: ["paperclip"] },
+      },
+    ]);
+    const ref = scopeThreadRef(ordinary.environmentId, ordinary.id);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: ref });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: null,
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn(),
+      routeDraftId: null,
+      routeThreadRef: ref,
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const ordinaryRow = screen.getByText("Thread 0", { exact: true }).first();
+    const paperclipRow = screen.getByText("Thread 1", { exact: true }).first();
+    await expect.element(ordinaryRow).toBeVisible();
+    await expect.element(paperclipRow).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Paperclip (1)", exact: true }));
+    await expect.element(paperclipRow).toBeVisible();
+    await expect.element(ordinaryRow).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "All threads", exact: true }));
+    await expect.element(ordinaryRow).toBeVisible();
+    await expect.element(paperclipRow).toBeVisible();
+
+    await userEvent.fill(screen.getByRole("combobox", { name: "Search threads" }), "Thread 1");
+    await expect.element(paperclipRow).toBeVisible();
+    await expect.element(ordinaryRow).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Threads", exact: true }));
+    await expect.element(paperclipRow).not.toBeInTheDocument();
+  });
+});
+
 describe("sidebar render isolation", () => {
   // regression: #33100 Cmd+J re-rendered every sidebar row, which took hundreds of ms with many threads
   it("does not re-render thread rows when a quick Mod shortcut opens and focuses the terminal", async () => {
