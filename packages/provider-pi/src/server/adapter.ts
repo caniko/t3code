@@ -211,6 +211,7 @@ export interface PiAdapterV2Options {
   readonly defaultBinary?: string;
   /** Tool name projecting subagent cards; pi-subagents uses "subagent", OMP uses "task". */
   readonly subagentToolName?: string;
+  readonly noNativeSubagentsConfig?: string;
   readonly continuationRequests?: {
     readonly offer: (
       request: ProviderContinuationRequests.ProviderContinuationRequest,
@@ -512,7 +513,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
-      const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
+      const provideCacheFs = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.mapError(
@@ -532,6 +533,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       if (!resolvedLaunchArgs.ok) {
         return yield* protocolError(resolvedLaunchArgs.message);
       }
+      const noNativeSubagentsConfig = options.noNativeSubagentsConfig;
+      const scopedConfigPath =
+        input.runtimePolicy.disableNativeSubagents === true && noNativeSubagentsConfig !== undefined
+          ? yield* provideCacheFs(
+              fileSystem
+                .makeTempFileScoped({ suffix: ".yml" })
+                .pipe(
+                  Effect.tap((file) => fileSystem.writeFileString(file, noNativeSubagentsConfig)),
+                ),
+            )
+          : undefined;
       const gateway = yield* (options.gateway ?? unmanagedPiGatewaySource).forSession(mcpSession);
       const resolvedToolProfile = resolvePiToolProfile(
         options.settings.toolProfile,
@@ -562,7 +574,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
           const launch = buildPiRpcLaunch({
-            launchArgs: resolvedLaunchArgs.args,
+            launchArgs:
+              scopedConfigPath === undefined
+                ? resolvedLaunchArgs.args
+                : [...resolvedLaunchArgs.args, "--config", scopedConfigPath],
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
             environment: { ...options.environment, T3CODE_THREAD_ID: input.threadId },
             mcpSession,
@@ -2915,7 +2930,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               nativeCompacting &&
               recordString(event, "error")?.startsWith(PI_COMPACTING_PROMPT_REJECTION) === true &&
               pendingPrompt !== undefined &&
-              responseTurn !== null
+              responseTurn !== null &&
+              responseTurn.turnInput.runtimePolicy.requireExactModelSelection !== true
             ) {
               heldPrompts.splice(rejectedHeldCount++, 0, pendingPrompt);
               return;
@@ -3100,7 +3116,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   if (
                     turn?.providerTurn.id !== held.providerTurnId ||
                     turn.interrupted ||
-                    stopRequested
+                    stopRequested ||
+                    turn.turnInput.runtimePolicy.requireExactModelSelection === true
                   )
                     continue;
                   yield* sendPrompt(held);
@@ -3544,7 +3561,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           ),
       );
 
-      const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
+      const applySelection = Effect.fnUntraced(function* (
+        modelSelection: ModelSelection,
+        requireExact: boolean,
+      ) {
         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
         // pi.setModel and /preset can change the model without an RPC event.
         // Confirm cached selections against Pi before skipping them.
@@ -3616,6 +3636,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           yield* request({ type: "set_thinking_level", level: thinking });
           appliedThinking = thinking;
         }
+        if (requireExact) yield* assertExactSelection(modelSelection);
         const requestedTier = getModelSelectionStringOptionValue(modelSelection, "serviceTier");
         const serviceTier =
           requestedTier === undefined || requestedTier === PI_STANDARD_SERVICE_TIER
@@ -3633,6 +3654,35 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             return yield* protocolError("M3 Code's Pi extension did not apply the service tier");
           }
           serviceTierMayBeSet = serviceTier !== null;
+        }
+      });
+
+      const assertExactSelection = Effect.fnUntraced(function* (selection: ModelSelection) {
+        const expected =
+          selection.model === PI_INHERIT_MODEL_SLUG
+            ? null
+            : resolvePiModelSlug(selection.model, discoveredModels);
+        const thinking = getModelSelectionStringOptionValue(selection, "thinking");
+        if (expected === null || thinking === undefined) {
+          return yield* protocolError(
+            "Exact Pi selection requires an explicit model and thinking level",
+          );
+        }
+        const state = yield* request({ type: "get_state" });
+        const model = recordField(state, "model");
+        const actualProvider = recordString(model, "provider");
+        const actualModel = recordString(model, "id");
+        const actualThinking = recordString(state, "thinkingLevel");
+        appliedThinking = actualThinking ?? null;
+        if (actualProvider !== expected.provider || actualModel !== expected.modelId) {
+          return yield* protocolError(
+            `Exact Pi model required: requested ${expected.provider}/${expected.modelId}, got ${actualProvider ?? "missing"}/${actualModel ?? "missing"}`,
+          );
+        }
+        if (actualThinking !== thinking) {
+          return yield* protocolError(
+            `Exact Pi thinking level required: requested ${thinking}, got ${actualThinking ?? "missing"}`,
+          );
         }
       });
 
@@ -3756,7 +3806,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const continuation =
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider";
-            if (!continuation) yield* applySelection(turnInput.modelSelection);
+            const requireExact = turnInput.runtimePolicy.requireExactModelSelection === true;
+            if (!continuation) {
+              yield* applySelection(turnInput.modelSelection, requireExact);
+            } else if (requireExact) {
+              yield* assertExactSelection(turnInput.modelSelection);
+            }
             if (turnInput.appThread.title !== appliedSessionName) {
               yield* request({
                 type: "set_session_name",
@@ -3777,6 +3832,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               !continuation && compactCommand === null
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
                 : null;
+            if (requireExact && compactCommand !== null) {
+              yield* assertExactSelection(turnInput.modelSelection);
+            }
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
             const providerTurn: OrchestrationV2ProviderTurn = {
@@ -3841,6 +3899,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   return yield* protocolError("Pi turn ownership changed before it could start");
                 }
                 if (pendingPromptResponsesDrained !== null) return pendingPromptResponsesDrained;
+                // A held strict prompt would be sent later without re-checking effective selection.
+                if (
+                  requireExact &&
+                  (payload !== null || compactCommand !== null) &&
+                  nativeCompacting
+                ) {
+                  return yield* protocolError("Cannot verify a Pi prompt deferred by compaction");
+                }
                 const wake = pendingWake?.state === state ? pendingWake : null;
                 if (wake !== null && wake.state.providerThread.appThreadId !== turnInput.threadId) {
                   return yield* protocolError("Pi native wake belongs to a different app thread");
@@ -3942,12 +4008,20 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                     steerInput.message.attachments,
                   )
                 : null;
+            const verifySelection =
+              (payload !== null || compactCommand !== null) &&
+              turn.turnInput.runtimePolicy.requireExactModelSelection === true;
+            if (verifySelection) yield* assertExactSelection(turn.turnInput.modelSelection);
             // prompt with steer atomically queues or starts; fire-and-forget under the permit avoids dialog deadlocks.
             // /compact uses its RPC, which aborts the agent first.
             yield* sessionEventPermit.withPermits(1)(
               Effect.gen(function* () {
                 if (threadState?.activeTurn !== turn) {
                   return yield* protocolError(`Pi turn ${steerInput.providerTurnId} is not active`);
+                }
+                // A held steer would be sent later without the state check above.
+                if (verifySelection && nativeCompacting) {
+                  return yield* protocolError("Cannot verify a Pi steer deferred by compaction");
                 }
                 if (compactCommand !== null) {
                   turn.manualCompactInFlight = true;
@@ -5204,6 +5278,9 @@ export function createPiAdapterV2Driver(options: {
           ...(flavor.subagentToolName === undefined
             ? {}
             : { subagentToolName: flavor.subagentToolName }),
+          ...(flavor.noNativeSubagentsConfig === undefined
+            ? {}
+            : { noNativeSubagentsConfig: flavor.noNativeSubagentsConfig }),
           continuationRequests,
         });
       },

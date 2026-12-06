@@ -11,6 +11,7 @@ export interface PiFlavor {
   readonly usageProvider: UsageProviderKind;
   /** Tool name this CLI uses for subagent fan-out (pi-subagents: "subagent"; OMP: "task"). */
   readonly subagentToolName?: string;
+  readonly noNativeSubagentsConfig?: string;
 }
 
 export const PI_FLAVOR: PiFlavor = {

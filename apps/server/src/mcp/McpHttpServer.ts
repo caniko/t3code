@@ -45,6 +45,7 @@ import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as Paperclip from "../orchestration-v2/PaperclipDispatchPolicy.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as McpWebhookTransport from "./McpWebhookTransport.ts";
@@ -292,6 +293,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+  const advertisesAdmission = (yield* Paperclip.admissionPublicKeyFile).length > 0;
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -368,38 +370,59 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
+    const admissionToken = request.headers[Paperclip.admissionHeader];
+    const paperclipAdmission =
+      admissionToken === undefined ||
+      limited.thread !== undefined ||
+      limited.client?.linked === true
+        ? undefined
+        : yield* Paperclip.authenticateAdmission(admissionToken);
+    if (admissionToken !== undefined && paperclipAdmission === undefined) {
+      return HttpServerResponse.empty({
+        status: 403,
+        headers: { "cache-control": "no-store", [Paperclip.admissionHeader]: "rejected" },
+      });
+    }
     return {
       ...limited,
       linkedEnvironments,
       workflows,
       origin,
+      ...(paperclipAdmission === undefined ? {} : { paperclipAdmission }),
       ...(forge === undefined ? {} : { forge }),
     };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
-  return Effect.fnUntraced(function* (httpEffect) {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    // The transport allows no browser Origin; refuse it before credentials, as the MCP spec requires.
-    if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
-    const admitted = yield* authenticateRequest(request);
-    if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
-    if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
-    const linkExpiresAt = admitted.client?.linkExpiresAt;
-    return yield* httpEffect.pipe(
-      Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
-      Effect.map(normalizeMcpHttpResponse),
-      Effect.map((response) => endWithSession(response, request, admitted.client)),
-      Effect.map((response) =>
-        linkExpiresAt === undefined
-          ? response
-          : HttpServerResponse.setHeader(
-              response,
-              McpInvocationContext.LINK_EXPIRES_AT_HEADER,
-              DateTime.formatIso(linkExpiresAt),
-            ),
-      ),
-    );
-  }) satisfies McpAuthMiddleware;
+  return Effect.fnUntraced(
+    function* (httpEffect) {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      // The transport allows no browser Origin; refuse it before credentials, as the MCP spec requires.
+      if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
+      const admitted = yield* authenticateRequest(request);
+      if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+      if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
+      const linkExpiresAt = admitted.client?.linkExpiresAt;
+      return yield* httpEffect.pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+        Effect.map(normalizeMcpHttpResponse),
+        Effect.map((response) => endWithSession(response, request, admitted.client)),
+        Effect.map((response) =>
+          linkExpiresAt === undefined
+            ? response
+            : HttpServerResponse.setHeader(
+                response,
+                McpInvocationContext.LINK_EXPIRES_AT_HEADER,
+                DateTime.formatIso(linkExpiresAt),
+              ),
+        ),
+      );
+    },
+    Effect.map((response) =>
+      advertisesAdmission && response.headers[Paperclip.admissionHeader] !== "rejected"
+        ? HttpServerResponse.setHeader(response, Paperclip.admissionHeader, "v1")
+        : response,
+    ),
+  ) satisfies McpAuthMiddleware;
 }).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
 
 const layerMcpAuthMiddleware = HttpRouter.middleware<{
@@ -1198,7 +1221,16 @@ export const layerOrchestratorToolkit = toolkitRegistration(
 ).pipe(Layer.provide(OrchestratorMcpService.layer), Layer.provide(ThreadMetadataMcpService.layer));
 
 export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
-const layerWorkflowToolkit = toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
+export const layerWorkflowToolkit = toolkitRegistration(
+  WorkflowToolkit,
+  WorkflowHandlers.layer,
+).pipe(
+  Layer.provide(
+    McpServer.visibility(({ method }) =>
+      Effect.sync(() => method !== "tools/list" || McpInvocationContext.hiddenFromThreads()),
+    ).layer,
+  ),
+);
 
 export const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
 
@@ -1306,7 +1338,9 @@ const layerToolExposure = Layer.effect(
       () =>
         server.tools
           // Search finds only what this caller could list; these predicates read the request's scope.
-          .filter(({ annotations }) => {
+          .filter(({ tool, annotations }) => {
+            if (tool.name === "t3_workflow" && !McpInvocationContext.hiddenFromThreads())
+              return false;
             const enabledWhen = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
             return (
               enabledWhen === undefined || enabledWhen({ protocolVersion: "", capabilities: {} })

@@ -54,7 +54,45 @@ vi.mock("../auth/EnvironmentAuth.ts", async (importOriginal) => {
 const threadId = ThreadId.make("thread-1");
 const runId = RunId.make("run-1");
 
-it.effect("list includes delegated threads across pages and still leaves out subagents", () =>
+it.effect.each([
+  {
+    name: "owner",
+    env: {},
+    authorization: "Bearer synthetic-token",
+    endpoint: "http://127.0.0.1:3773/mcp",
+  },
+  {
+    name: "OMP/Pi",
+    env: { T3_MCP_URL: "http://localhost:3378/mcp", T3_MCP_BEARER_TOKEN: "thread-token" },
+    authorization: "Bearer thread-token",
+    endpoint: "http://localhost:3378/mcp",
+  },
+  {
+    name: "Antigravity/ACP",
+    env: {
+      T3_ACP_MCP_ENDPOINT: "http://localhost:3379/mcp",
+      T3_ACP_MCP_AUTHORIZATION: "Bearer acp-token",
+      T3CODE_THREAD_ID: threadId,
+    },
+    authorization: "Bearer acp-token",
+    endpoint: "http://localhost:3379/mcp",
+  },
+  { name: "partial OMP/Pi credentials", env: { T3_MCP_BEARER_TOKEN: "thread-token" } },
+  { name: "partial ACP credentials", env: { T3_ACP_MCP_ENDPOINT: "http://localhost:3379/mcp" } },
+  {
+    name: "blank ACP credentials",
+    env: { T3_ACP_MCP_ENDPOINT: "http://localhost:3379/mcp", T3_ACP_MCP_AUTHORIZATION: "Bearer " },
+  },
+  {
+    name: "mixed provider credentials",
+    env: { T3_ACP_MCP_ENDPOINT: "http://localhost:3379/mcp", T3_MCP_BEARER_TOKEN: "thread-token" },
+  },
+  { name: "thread marker without credentials", env: { T3CODE_THREAD_ID: threadId } },
+  {
+    name: "ACP launcher marker without credentials",
+    env: { T3_ACP_MCP_CALL: "/bin/t3-acp-mcp-call" },
+  },
+])("lists threads within the CLI caller's authority ($name)", ({ env, authorization, endpoint }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -95,8 +133,12 @@ it.effect("list includes delegated threads across pages and still leaves out sub
       ...item("delegated"),
       delegatedFrom: { environmentId: "env-1", threadId: "remote", title: "Remote" },
     };
-    const subagent = { ...item("child"), parentThreadId: "root", relationshipToParent: "subagent" };
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
+    const subagent = {
+      ...item("child"),
+      parentThreadId: "root",
+      relationshipToParent: "subagent",
+    };
+    using session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
       Effect.succeed({
         call: (tool, args) => {
           if (tool === "t3_project_list")
@@ -123,14 +165,34 @@ it.effect("list includes delegated threads across pages and still leaves out sub
         },
       }),
     );
-    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+    const list = Command.runWith(threadCommand, { version: "0.0.0" })([
       "list",
       "--project",
       projectId,
       "--json",
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({
+            env: {
+              T3CODE_PORT: "3773",
+              ...env,
+            },
+          }),
+        ),
+      ),
+    );
+    if (authorization === undefined) {
+      const error = yield* list.pipe(Effect.flip);
+      assert.equal(error._tag, "ThreadUsageError");
+      assert.lengthOf(session.mock.calls, 0);
+      return;
+    }
+    yield* list;
+    assert.equal(session.mock.calls[0]?.[0].authorization, authorization);
+    assert.equal(session.mock.calls[0]?.[0].endpoint, endpoint);
     const listed = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as Array<{
       threadId: string;
     }>;
@@ -149,6 +211,79 @@ it.effect("list includes delegated threads across pages and still leaves out sub
       ),
     ),
   ),
+);
+
+it.effect.each([
+  { command: "start", supported: false },
+  { command: "send", supported: false },
+  { command: "send", supported: true },
+] as const)(
+  "fails closed for --admission ($command, daemon support: $supported)",
+  ({ command, supported }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-admission-" });
+      const admission = path.join(baseDir, "admission");
+      yield* fs.writeFileString(admission, "fixture-admission\n");
+      yield* persistServerRuntimeState({
+        path: path.join(baseDir, "userdata", "server-runtime.json"),
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl: undefined },
+          port: 3_773,
+        }),
+      });
+      const methods: string[] = [];
+      using _fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        const request = JSON.parse(String(init?.body)) as {
+          id?: string;
+          method: string;
+          params?: { name: string };
+        };
+        methods.push(request.params?.name ?? request.method);
+        if (request.method === "initialize") {
+          return Response.json(
+            { jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18" } },
+            { headers: supported ? { "m3-paperclip-admission": "v1" } : {} },
+          );
+        }
+        if (request.method === "notifications/initialized")
+          return new Response(null, { status: 202 });
+        assert.equal(new Headers(init?.headers).get("m3-paperclip-admission"), "fixture-admission");
+        return new Response(null, {
+          status: 403,
+          headers: { "m3-paperclip-admission": "rejected" },
+        });
+      });
+      const outcome = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+        command,
+        command === "start" ? "project-1" : threadId,
+        "Continue.",
+        "--admission",
+        admission,
+        "--base-dir",
+        baseDir,
+        "--json",
+      ]).pipe(Effect.flip);
+      const diagnostic = supported
+        ? "The M3 daemon rejected the Paperclip launch admission."
+        : "The running M3 daemon does not enforce Paperclip launch admission.";
+      assert.equal(outcome.message, diagnostic);
+      assert.deepEqual(
+        methods,
+        supported ? ["initialize", "notifications/initialized", "t3_thread_send"] : ["initialize"],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          NetService.layer,
+          ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+        ),
+      ),
+    ),
 );
 
 it.effect("tags and untags existing threads by id without starting a run", () =>

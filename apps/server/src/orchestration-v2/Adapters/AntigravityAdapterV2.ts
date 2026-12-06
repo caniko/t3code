@@ -93,7 +93,10 @@ const AntigravityProviderCapabilitiesV2 = {
 export type AntigravityAdapterV2RuntimeInput = Omit<
   AntigravityAcpRuntimeInput,
   "spawn" | "childProcessSpawner"
-> & { readonly processEnvironment?: NodeJS.ProcessEnv };
+> & {
+  readonly processEnvironment?: NodeJS.ProcessEnv;
+  readonly disableNativeSubagents?: boolean;
+};
 
 export interface AntigravityAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
@@ -158,9 +161,7 @@ interface AntigravityFlavorServices {
   readonly host: ProviderHost.ProviderHost["Service"];
 }
 
-const fleetixPoolQuotaRoute: NonNullable<AcpAdapterV2Flavor["fleetixPoolQuotaRoute"]> = (
-  runtime,
-) =>
+const fleetixPoolQuotaRoute: NonNullable<AcpAdapterV2Flavor["fleetixPoolQuotaRoute"]> = (runtime) =>
   "fleetixPoolQuotaRoute" in runtime && typeof runtime.fleetixPoolQuotaRoute === "string"
     ? runtime.fleetixPoolQuotaRoute
     : undefined;
@@ -197,6 +198,7 @@ export function makeAntigravityAcpAdapterFlavor(
             mcpServers: [...input.mcpServers, ...profileServers],
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            disableNativeSubagents: input.runtimePolicy.disableNativeSubagents === true,
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
@@ -373,7 +375,13 @@ export function makeAntigravityAcpAdapterFlavor(
           request,
         }),
     },
-    permissionDisposition: antigravityPermissionDisposition,
+    permissionDisposition: (policy, request) =>
+      policy.disableNativeSubagents === true &&
+      /^(?:Run|Running) (?:start_subagent|invoke_subagent|define_subagent|swarm)\??$/.test(
+        request.toolCall.title ?? "",
+      )
+        ? "deny"
+        : antigravityPermissionDisposition(policy, request),
     approvalOptions: antigravityApprovalOptions,
     extractPermissionQuestion: (request) => {
       const question = extractAntigravityUserInputQuestion(request);

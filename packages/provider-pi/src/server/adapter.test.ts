@@ -6,6 +6,7 @@ import {
   CheckpointId,
   ChatAttachmentId,
   EnvironmentId,
+  MessageId,
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -685,6 +686,7 @@ const startTurn = Effect.fnUntraced(function* (
   runOrdinal = 1,
   threadId = THREAD_ID,
   continuation = false,
+  requireExactModelSelection = false,
 ) {
   const appThread = yield* makeAppThread(model, threadId);
   const runId = RunId.make(`run:${threadId}:${runOrdinal}`);
@@ -705,7 +707,9 @@ const startTurn = Effect.fnUntraced(function* (
       creationSource: continuation ? "provider" : "web",
     },
     modelSelection: selection ?? modelSelection(model),
-    runtimePolicy,
+    runtimePolicy: requireExactModelSelection
+      ? { ...runtimePolicy, requireExactModelSelection }
+      : runtimePolicy,
   });
 });
 
@@ -3037,6 +3041,200 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect.each(["thinking", "model", "exact"] as const)(
+    "checks the effective OMP selection before prompting in strict mode (%s)",
+    (outcome) =>
+      Effect.gen(function* () {
+        const fake: FakePi = yield* makeFakePiWithResponses((request, response) =>
+          Effect.sync(() => {
+            if (request.type === "set_thinking_level" && outcome === "thinking") {
+              fake.changeNatively({ thinking: "high" });
+            }
+            if (request.type === "set_model" && outcome === "model") {
+              fake.changeNatively({ model: "openai-codex/gpt-6.2-astra" });
+            }
+            return response;
+          }),
+        );
+        const { runtime } = yield* openRuntime(
+          fake,
+          "default",
+          THREAD_ID,
+          SESSION_ID,
+          undefined,
+          undefined,
+          undefined,
+          { driverKind: ProviderDriverKind.make("omp") },
+        );
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const requested = "openai-codex/gpt-6.2-sol";
+        const result = yield* startTurn(
+          runtime,
+          providerThread,
+          "default",
+          [],
+          "Review the changes",
+          {
+            instanceId: PI_INSTANCE_ID,
+            model: requested,
+            options: [{ id: "thinking", value: "xhigh" }],
+          },
+          1,
+          THREAD_ID,
+          false,
+          true,
+        ).pipe(Effect.result);
+        if (outcome === "exact") {
+          assert.equal(result._tag, "Success");
+          yield* fake.takeRequest("prompt");
+          assert.deepEqual(fake.promptModels, [requested]);
+          assert.deepEqual(fake.promptThinkingLevels, ["xhigh"]);
+        } else {
+          assert.equal(result._tag, "Failure");
+          if (result._tag === "Failure")
+            assert.include(
+              String(result.failure.cause),
+              outcome === "thinking"
+                ? "requested xhigh, got high"
+                : "got openai-codex/gpt-6.2-astra",
+            );
+          assert.deepEqual(fake.promptModels, []);
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    [
+      "model",
+      { model: "openai-codex/gpt-6.2-astra" },
+      "got openai-codex/gpt-6.2-astra",
+      "Inspect the tests, too.",
+    ],
+    ["thinking", { thinking: "high" }, "requested xhigh, got high", "Inspect the tests, too."],
+    [
+      "compact model",
+      { model: "openai-codex/gpt-6.2-astra" },
+      "got openai-codex/gpt-6.2-astra",
+      "/compact Preserve pending work",
+    ],
+    [
+      "compact thinking",
+      { thinking: "high" },
+      "requested xhigh, got high",
+      "/compact Preserve pending work",
+    ],
+  ] as const)("rejects strict OMP steering when the native %s drifts", ([, drift, detail, text]) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        undefined,
+        undefined,
+        undefined,
+        { driverKind: ProviderDriverKind.make("omp") },
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const requested = "openai-codex/gpt-6.2-sol";
+      fake.deferNextLifecycle("prompt");
+      yield* startTurn(
+        runtime,
+        providerThread,
+        "default",
+        [],
+        "Review the changes",
+        {
+          instanceId: PI_INSTANCE_ID,
+          model: requested,
+          options: [{ id: "thinking", value: "xhigh" }],
+        },
+        1,
+        THREAD_ID,
+        false,
+        true,
+      );
+      yield* fake.takeRequest("prompt");
+      const running = yield* takeEvent((event) => event.type === "provider_turn.updated");
+      if (running.type !== "provider_turn.updated") return yield* Effect.die("Missing turn");
+      fake.changeNatively(drift);
+      const error = yield* runtime
+        .steerTurn({
+          threadId: THREAD_ID,
+          runId: RunId.make("run:thread-pi-test:1"),
+          providerThread,
+          providerTurnId: running.providerTurn.id,
+          message: {
+            messageId: MessageId.make("message:strict-drift-steer"),
+            text,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        })
+        .pipe(Effect.flip);
+      assert.include(String(error.cause), detail);
+      assert.deepEqual(fake.promptModels, [requested]);
+      assert.deepEqual(fake.promptThinkingLevels, ["xhigh"]);
+      assert.isFalse(fake.allRequests().some((request) => request["type"] === "compact"));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["Verify compaction rejection", "/compact Preserve pending work"])(
+    "rejects strict OMP turn start while native compaction is active (%s)",
+    (text) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime } = yield* openRuntime(
+          fake,
+          "default",
+          THREAD_ID,
+          SESSION_ID,
+          undefined,
+          undefined,
+          undefined,
+          { driverKind: ProviderDriverKind.make("omp") },
+        );
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* fake.emit({ type: "compaction_start", reason: "manual" });
+        yield* Effect.yieldNow;
+        const error = yield* startTurn(
+          runtime,
+          providerThread,
+          "default",
+          [],
+          text,
+          {
+            instanceId: PI_INSTANCE_ID,
+            model: "openai-codex/gpt-6.2-sol",
+            options: [{ id: "thinking", value: "xhigh" }],
+          },
+          1,
+          THREAD_ID,
+          false,
+          true,
+        ).pipe(Effect.flip);
+        assert.include(String(error.cause), "Cannot verify a Pi prompt deferred by compaction");
+        yield* fake.emit({ type: "compaction_end" });
+        yield* Effect.yieldNow;
+        assert.deepEqual(fake.promptModels, []);
+        assert.isFalse(fake.allRequests().some((request) => request["type"] === "compact"));
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect.each([false, true, "previous"] as const)(
     "resets applied thinking when returning to Pi default (failed first restore: %s)",
     (failFirstRestore) =>
@@ -3882,6 +4080,46 @@ describe("PiAdapterV2", () => {
     driverKind: ProviderDriverKind.make("omp"),
     subagentToolName: "task",
   };
+
+  it.effect("passes the native-task deny overlay only to a scoped OMP process", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = { task: { maxRecursionDepth: 0 }, tools: { approval: { task: "deny" } } };
+      for (const disableNativeSubagents of [true, false]) {
+        yield* Effect.gen(function* () {
+          const fake = yield* makeFakePi;
+          const adapter = yield* makePiAdapterV2({
+            ...OMP_FLAVOR_OVERRIDE,
+            instanceId: ProviderInstanceId.make("omp"),
+            settings: {
+              enabled: true,
+              binaryPath: "omp",
+              launchArgs: "",
+              toolProfile: "auto",
+              customModels: [],
+            },
+            environment: {},
+            noNativeSubagentsConfig: JSON.stringify(config),
+          }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner));
+          yield* adapter.openSession({
+            threadId: THREAD_ID,
+            providerSessionId: SESSION_ID,
+            modelSelection: modelSelection("default"),
+            runtimePolicy: { ...runtimePolicy, disableNativeSubagents },
+          });
+          const args = fake.lastSpawn().args;
+          const index = args.indexOf("--config");
+          if (!disableNativeSubagents) {
+            assert.equal(index, -1);
+            return;
+          }
+          assert.isAtLeast(index, 0);
+          const file = args[index + 1]!;
+          assert.deepEqual(JSON.parse(yield* fs.readFileString(file)), config);
+        }).pipe(Effect.scoped);
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
 
   it.effect("projects OMP task tool progress and results as subagent cards", () =>
     Effect.gen(function* () {

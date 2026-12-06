@@ -34,6 +34,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
+import type { Admission } from "../../../orchestration-v2/PaperclipDispatchPolicy.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -62,6 +63,8 @@ const clientLaunchHarness = (input: {
   readonly overrideScripts?: readonly ProjectScript[];
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
   readonly workspaceRoot?: string;
+  readonly paperclipAdmission?: Admission;
+  readonly callerThread?: McpInvocationContext.McpThreadCaller;
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
   readonly hostedAppUrl?: string;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
@@ -109,7 +112,10 @@ const clientLaunchHarness = (input: {
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId: EnvironmentId.make("environment"),
       requestNamespace: "client:session-1",
-      thread: undefined,
+      thread: input.callerThread,
+      ...(input.paperclipAdmission === undefined
+        ? {}
+        : { paperclipAdmission: input.paperclipAdmission }),
       client: {
         sessionId: "session-1",
         label: "Claude Code",
@@ -130,6 +136,7 @@ const clientLaunchHarness = (input: {
                 id: launch.threadId,
                 projectId: launch.projectId,
                 modelSelection: launch.modelSelection,
+                paperclipPolicy: launch.paperclipPolicy,
                 deletedAt: null,
               } as unknown as OrchestrationV2ThreadShell),
         );
@@ -178,6 +185,7 @@ const clientLaunchHarness = (input: {
             ? Option.some({
                 id,
                 workspaceRoot: input.workspaceRoot ?? "/projects/client-target",
+                updatedAt: "2026-01-01T00:00:00Z",
                 defaultModelSelection: projectDefaults.model,
               } as unknown as ProjectRecord)
             : Option.none(),
@@ -202,6 +210,106 @@ const clientLaunchHarness = (input: {
   );
   return { projectId, modelSelection, projectDefaults, dependencies: layerDependencies };
 };
+
+it.effect("only starts dispatch for a matching, allowed Paperclip admission", () =>
+  Effect.gen(function* () {
+    const workspaceRoot = yield* Effect.promise(() => NodeFSP.realpath(process.cwd()));
+    const neon: ModelSelection = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    };
+    const sol: ModelSelection = {
+      instanceId: ProviderInstanceId.make("omp"),
+      model: "openai-codex/gpt-6.2-sol",
+      options: [{ id: "thinking", value: "medium" }],
+    };
+    const astra: ModelSelection = {
+      ...sol,
+      model: "openai-codex/gpt-6.2-astra",
+      options: [{ id: "thinking", value: "xhigh" }],
+    };
+    const attempt = Effect.fnUntraced(function* (
+      model: ModelSelection,
+      admitted: ModelSelection,
+      patch: Partial<Admission> = {},
+      detachedFrom?: ThreadLaunch.ThreadLaunchInput,
+    ) {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = detachedFrom ? [detachedFrom] : [];
+      const admission = {
+        action: "start" as const,
+        projectId: ProjectId.make("project:client-target"),
+        projectUpdatedAt: "2026-01-01T00:00:00Z",
+        workspaceRoot,
+        requestId: "test-request",
+        expiresAt: 123,
+        primary: {
+          providerInstanceId: admitted.instanceId,
+          model: admitted.model,
+          options: admitted.options ?? [],
+        },
+        ...patch,
+      } as Admission;
+      const { projectId, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        workspaceRoot,
+        launched,
+        ...(detachedFrom?.threadId === undefined
+          ? { paperclipAdmission: admission }
+          : {
+              callerThread: {
+                threadId: detachedFrom.threadId,
+                providerSessionId: "paperclip-session",
+                providerInstanceId: neon.instanceId,
+              },
+            }),
+        defaultThreadEnvMode: "worktree",
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      yield* toolkit
+        .handle("t3_thread_launch", {
+          projectId,
+          title: "Keep This",
+          message: "do the work",
+          generateTitle: true,
+          modelSelection: model,
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      return launched[detachedFrom === undefined ? 0 : 1];
+    });
+    for (const model of [neon, sol, astra]) {
+      const launch = yield* attempt(model, model);
+      expect(launch?.paperclipPolicy?.primary).toEqual(model);
+      expect(launch?.title).toBe("Keep This");
+      expect(launch?.workspaceStrategy).toEqual({ type: "root" });
+    }
+    const root = yield* attempt(neon, neon);
+    expect(root).toBeDefined();
+    expect(yield* attempt(neon, neon, {}, root)).toBeUndefined();
+    expect(yield* attempt(neon, sol)).toBeUndefined();
+    for (const effort of [undefined, "medium", "xhigh", "max"]) {
+      const { options: _, ...selection } = neon;
+      const banned =
+        effort === undefined
+          ? selection
+          : { ...selection, options: [{ id: "thought_level", value: effort }] };
+      expect(yield* attempt(banned, banned)).toBeUndefined();
+    }
+    const hydrogen = { ...neon, model: "gemini-4-hydrogen" };
+    expect(yield* attempt(hydrogen, hydrogen)).toBeUndefined();
+    expect(
+      yield* attempt(neon, neon, { projectId: ProjectId.make("wrong-project") }),
+    ).toBeUndefined();
+    expect(yield* attempt(neon, neon, { projectUpdatedAt: "changed" })).toBeUndefined();
+    expect(yield* attempt(neon, neon, { workspaceRoot: "/different-checkout" })).toBeUndefined();
+  }),
+);
 
 it.effect(
   "a client launches with the project's default model and mode, capped at its ceiling",

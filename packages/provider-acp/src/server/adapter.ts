@@ -9233,6 +9233,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
         });
 
+        const strictPromptOptions = (input: ProviderAdapter.ProviderAdapterV2TurnInput) => {
+          if (input.runtimePolicy.requireExactModelSelection !== true) return {};
+          const selection = input.modelSelection;
+          const thoughtLevel = selection.options?.find(
+            (option) => option.id === "thought_level",
+          )?.value;
+          return {
+            requiredSelection: {
+              model: flavor.resolveModelId?.(selection) ?? selection.model,
+              thoughtLevel: typeof thoughtLevel === "string" ? thoughtLevel : undefined,
+            },
+          };
+        };
+
         const configureSession = Effect.fnUntraced(function* (
           startResult: AcpSessionRuntime.AcpSessionRuntimeStartResult,
           modelSelection: ModelSelection,
@@ -9290,6 +9304,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               appliedModel = requestedModel;
             }
           }
+          if (
+            runtimePolicy.requireExactModelSelection === true &&
+            appliedModel !== requestedModel
+          ) {
+            return yield* rejectedModel(
+              EffectAcpErrors.AcpRequestError.invalidParams(
+                "The provider did not apply the required model.",
+              ),
+            );
+          }
+          const rejectRequiredOption = (id: string) =>
+            rejectedModel(
+              EffectAcpErrors.AcpRequestError.invalidParams(
+                `The provider cannot apply required model option '${id}'.`,
+              ),
+            );
           if (appliedModel !== undefined) {
             const applied = appliedModel;
             yield* Ref.update(activeSessionSetup, (setup) => {
@@ -9365,6 +9395,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const unsupportedConfigIds = configSelections
             .map((selection) => selection.id)
             .filter((id) => !availableConfigIds.has(id));
+          if (
+            runtimePolicy.requireExactModelSelection === true &&
+            unsupportedConfigIds.length > 0
+          ) {
+            return yield* rejectRequiredOption(unsupportedConfigIds.join(", "));
+          }
           if (unsupportedConfigIds.length > 0) {
             yield* Effect.logWarning(
               "ACP session does not expose requested configuration option(s)",
@@ -9387,12 +9423,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const advertisedValues = option.options.flatMap((entry) =>
                 "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
               );
-              if (!advertisedValues.includes(selection.value)) continue;
+              if (!advertisedValues.includes(selection.value)) {
+                if (runtimePolicy.requireExactModelSelection === true) {
+                  return yield* rejectRequiredOption(selection.id);
+                }
+                continue;
+              }
             }
             yield* runtime.setConfigOption(selection.id, selection.value).pipe(
               Effect.catchTags({
                 AcpRequestError: (error) =>
-                  error.code === -32602
+                  error.code === -32602 && runtimePolicy.requireExactModelSelection !== true
                     ? Effect.logWarning("ACP session rejected a configuration option value", {
                         optionId: selection.id,
                         value: selection.value,
@@ -11262,6 +11303,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const promptOptions = {
               dispatched: context.promptDispatched,
               released: context.foregroundIdle,
+              ...strictPromptOptions(turnInput),
             };
             context.promptSentAt = yield* Clock.currentTimeMillis;
             if (promptInactivityTimeoutMillis !== undefined) {
@@ -11502,6 +11544,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                                 {
                                   dispatched: context.promptDispatched,
                                   released: releasedForSteer,
+                                  ...strictPromptOptions(context.input),
                                 },
                               ),
                             superseded,

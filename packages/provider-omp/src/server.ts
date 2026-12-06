@@ -21,6 +21,10 @@ export const OMP_FLAVOR: PiFlavor = {
   defaultAgentDirSegments: [".omp", "agent"],
   usageProvider: "omp",
   subagentToolName: "task",
+  noNativeSubagentsConfig: JSON.stringify({
+    task: { maxRecursionDepth: 0 },
+    tools: { approval: { task: "deny" } },
+  }),
 };
 
 const DEFAULT_OMP_SETTINGS = Schema.decodeSync(OmpSettings)({});

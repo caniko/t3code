@@ -1548,6 +1548,26 @@ it.effect("reads a delegated child's recent, unfinished and task runs without it
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("Paperclip fanout counts unique active descendants across sibling and nested tasks", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const root = ThreadId.make("paperclip-root");
+    const addTask = (id: string, parent: string, child: string, status = "running") =>
+      sql`INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json)
+        VALUES (${id}, ${parent}, 'node', 'omp', ${child}, 'app_owned', ${status}, '', '{}')`;
+    yield* addTask("a", root, "child-a");
+    yield* addTask("a-old", root, "child-a", "completed");
+    yield* addTask("b", root, "child-b", "completed");
+    yield* addTask("c", "child-b", "child-c", "waiting");
+    yield* addTask("unrelated", "other-root", "unrelated-child");
+    assert.equal(yield* store.countActiveChildTree(root, 6), 2);
+    for (let i = 0; i < 5; i++) yield* addTask(`more-${i}`, "child-a", `grandchild-${i}`);
+    assert.equal(yield* store.countActiveChildTree(root, 6), 6);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("shells flag a latest run triggered by a provider background wake", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

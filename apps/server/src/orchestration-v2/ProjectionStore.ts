@@ -595,6 +595,11 @@ export interface ProjectionStoreV2Shape {
     limit: number,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  readonly countActiveChildTree: (
+    rootThreadId: ThreadId,
+    limit: number,
+    excluding?: ThreadId,
+  ) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
   readonly listAppOwnedChildThreadIds: (
@@ -1997,6 +2002,9 @@ export function threadShellFromProjection(
     ...(projection.thread.linkOrigin === undefined
       ? {}
       : { linkOrigin: projection.thread.linkOrigin }),
+    ...(projection.thread.paperclipPolicy === undefined
+      ? {}
+      : { paperclipPolicy: projection.thread.paperclipPolicy }),
     ...(projection.thread.delegatedFrom === undefined
       ? {}
       : { delegatedFrom: projection.thread.delegatedFrom }),
@@ -2318,6 +2326,9 @@ function shellFromState(input: {
     ...(input.state.thread.linkOrigin === undefined
       ? {}
       : { linkOrigin: input.state.thread.linkOrigin }),
+    ...(input.state.thread.paperclipPolicy === undefined
+      ? {}
+      : { paperclipPolicy: input.state.thread.paperclipPolicy }),
     ...(input.state.thread.delegatedFrom === undefined
       ? {}
       : { delegatedFrom: input.state.thread.delegatedFrom }),
@@ -6912,6 +6923,36 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+    const countActiveChildTree: ProjectionStoreV2Shape["countActiveChildTree"] = (
+      rootThreadId,
+      limit,
+      excluding,
+    ) =>
+      sql<{ count: number }>`WITH RECURSIVE descendants(thread_id) AS (
+        SELECT child_thread_id FROM orchestration_v2_projection_subagents
+        WHERE thread_id = ${rootThreadId} AND origin = 'app_owned' AND child_thread_id IS NOT NULL
+        UNION
+        SELECT task.child_thread_id FROM orchestration_v2_projection_subagents AS task
+        JOIN descendants AS parent ON parent.thread_id = task.thread_id
+        WHERE task.origin = 'app_owned' AND task.child_thread_id IS NOT NULL
+      )
+      SELECT COUNT(*) AS count FROM (
+        SELECT child.thread_id FROM descendants AS child
+        WHERE child.thread_id IS NOT ${excluding ?? null} AND (
+          EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs AS run
+            WHERE run.thread_id = child.thread_id
+            AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+          ) OR EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_subagents AS task
+            WHERE task.child_thread_id = child.thread_id AND task.status IN ('pending', 'running', 'waiting')
+          )
+        )
+        LIMIT ${limit}
+      )`.pipe(
+        Effect.map((rows) => rows[0]?.count ?? 0),
+        Effect.mapError(controlReadError(rootThreadId)),
+      );
     const listAppOwnedChildThreadIds: ProjectionStoreV2Shape["listAppOwnedChildThreadIds"] = (
       threadId,
     ) =>
@@ -10119,6 +10160,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getMessageCount: readOnReader(getMessageCount),
       getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),
+      countActiveChildTree: readOnReader(countActiveChildTree),
       getRunCount: readOnReader(getRunCount),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),

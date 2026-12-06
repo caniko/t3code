@@ -15,6 +15,7 @@ import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
+import type { Admission } from "../orchestration-v2/PaperclipDispatchPolicy.ts";
 
 const ALL_MCP_CAPABILITIES = [
   "preview",
@@ -152,6 +153,7 @@ export interface McpInvocationScope {
   readonly requestNamespace: string;
   readonly thread: McpThreadCaller | undefined;
   readonly client: McpClientCaller | undefined;
+  readonly paperclipAdmission?: Admission;
   /** False while the Linked environments beta is off here; `/mcp` reads it per request. */
   readonly linkedEnvironments?: boolean;
   /** The broadest runtime mode an administrator lets a thread run in here. Unset is full access. */

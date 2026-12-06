@@ -45,6 +45,7 @@ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
+import * as Paperclip from "./PaperclipDispatchPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as InferenceServerRegistry from "../inference/InferenceServerRegistry.ts";
 import {
@@ -834,6 +835,48 @@ export const layer: Layer.Layer<
           });
         },
       );
+      const paperclipPolicy = projection.thread.paperclipPolicy;
+      // Older delegated receipts can have a child without the scope field. Never start such a
+      // child under an admitted ancestor; replaying the receipt itself remains read-only.
+      if (
+        paperclipPolicy === undefined &&
+        projection.thread.lineage.relationshipToParent === "subagent"
+      ) {
+        let parentId = projection.thread.lineage.parentThreadId;
+        while (parentId !== null) {
+          const parent = yield* projectionStore.findThread(parentId);
+          if (parent?.paperclipPolicy !== undefined) {
+            yield* settleStartFailure({
+              signal: "paperclip-dispatch-refused",
+              title: "Paperclip dispatch refused",
+              error: new Error(
+                "The delegated child has no verified Paperclip dispatch provenance.",
+              ),
+            });
+            return;
+          }
+          parentId =
+            parent?.lineage.relationshipToParent === "subagent"
+              ? parent.lineage.parentThreadId
+              : null;
+        }
+      }
+      if (paperclipPolicy !== undefined) {
+        const project = yield* projects.getById(projection.thread.projectId);
+        if (
+          projection.thread.worktreePath !== null ||
+          !Paperclip.allowedThreadSelection(projection.thread, run.modelSelection) ||
+          Option.isNone(project) ||
+          !(yield* Paperclip.matchesCheckout(paperclipPolicy, project.value))
+        ) {
+          yield* settleStartFailure({
+            signal: "paperclip-dispatch-refused",
+            title: "Paperclip dispatch refused",
+            error: new Error("The model or checkout does not match the Paperclip dispatch policy."),
+          });
+          return;
+        }
+      }
       if (
         expandAssistantCitationsForProvider(providerMessage.text).length >
         PROVIDER_SEND_TURN_MAX_INPUT_CHARS

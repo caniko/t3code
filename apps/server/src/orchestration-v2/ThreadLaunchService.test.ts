@@ -65,6 +65,7 @@ import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { AuthorizedMessageThread } from "./PaperclipDispatchPolicy.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -1063,6 +1064,184 @@ it.effect("arms durable title generation after accepting the first message", () 
         DateTime.toEpochMillis(renamed.thread.updatedAt),
       );
     }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+it.effect("keeps the supplied Paperclip title even if title regeneration was queued", () =>
+  Effect.gen(function* () {
+    const harness = makeHarness({ generateTitle: () => Effect.succeed({ title: "Wrong title" }) });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+      const rootThreadId = ThreadId.make("paperclip-title");
+      const launched = yield* launches.launch({
+        ...launchInput({ command: "paperclip-title-create", thread: rootThreadId }),
+        title: "Supplied Paperclip title",
+        paperclipPolicy: {
+          rootThreadId,
+          projectId,
+          primary: modelSelection,
+          workspaceRoot: project.workspaceRoot,
+          projectUpdatedAt: project.updatedAt,
+        },
+      });
+      const requestId = CommandId.make("paperclip-title-regeneration");
+      yield* threads.dispatch({
+        type: "thread.metadata.update",
+        commandId: requestId,
+        threadId: launched.threadId,
+        regenerateTitle: true,
+      });
+      yield* service.execute({
+        threadId: launched.threadId,
+        requestId,
+        kind: { type: "regenerate" },
+      });
+      const { thread } = yield* threads.getThreadProjection(launched.threadId);
+      assert.equal(thread.title, "Supplied Paperclip title");
+      assert.equal(harness.generateThreadTitle.mock.calls.length, 0);
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+it.effect.each([false, true])(
+  "checks the committed admission after a concurrent Paperclip launch (winner sent message: %s)",
+  (winnerSentMessage) => {
+    const loserAtDispatch = Deferred.makeUnsafe<void>();
+    const releaseLoser = Deferred.makeUnsafe<void>();
+    const losingRevision = "2026-06-21T00:00:00.000Z";
+    const harness = makeHarness({
+      dispatch: (command, dispatch) =>
+        command.type === "thread.create" &&
+        command.paperclipPolicy?.projectUpdatedAt === losingRevision
+          ? Deferred.succeed(loserAtDispatch, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseLoser)),
+              Effect.andThen(() => dispatch(command)),
+            )
+          : dispatch(command),
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const rootThreadId = ThreadId.make("paperclip-launch-receipt");
+      const admission = {
+        rootThreadId,
+        projectId,
+        primary: modelSelection,
+        workspaceRoot: project.workspaceRoot,
+        projectUpdatedAt: project.updatedAt,
+      };
+      const retry = {
+        ...launchInput({
+          command: "paperclip-launch-receipt",
+          thread: rootThreadId,
+          message: "Start",
+        }),
+        paperclipPolicy: admission,
+      };
+      const { initialMessage: _message, ...draft } = retry;
+      const loser = yield* launches
+        .launch({ ...retry, paperclipPolicy: { ...admission, projectUpdatedAt: losingRevision } })
+        .pipe(Effect.flip, Effect.forkScoped);
+      // Both admissions reached the create path, before either committed this request ID.
+      yield* Deferred.await(loserAtDispatch);
+      const winner = yield* launches.launch(winnerSentMessage ? retry : draft);
+      yield* Deferred.succeed(releaseLoser, undefined);
+      assert.include(String((yield* Fiber.join(loser)).cause), "must match the admitted thread");
+      for (const paperclipPolicy of [
+        {
+          ...admission,
+          primary: { ...modelSelection, options: [{ id: "effort", value: "high" }] },
+        },
+        { ...admission, workspaceRoot: "/different-checkout" },
+      ]) {
+        const rejected = yield* launches
+          .launch({
+            ...retry,
+            modelSelection: paperclipPolicy.primary,
+            paperclipPolicy,
+          })
+          .pipe(Effect.flip);
+        assert.include(String(rejected.cause), "must match the admitted thread");
+      }
+      assert.lengthOf(
+        (yield* threads.getThreadProjection(rootThreadId)).runs,
+        winnerSentMessage ? 1 : 0,
+      );
+      const accepted = yield* launches.launch(retry);
+      const replayed = yield* launches.launch(retry);
+      const runId = accepted.projection.runs[0]?.id;
+      assert.isDefined(runId);
+      assert.equal(replayed.projection.runs[0]?.id, runId);
+      if (winnerSentMessage) assert.equal(winner.projection.runs[0]?.id, runId);
+      assert.lengthOf((yield* threads.getThreadProjection(rootThreadId)).runs, 1);
+    }).pipe(Effect.scoped, Effect.provide(harness.layer));
+  },
+);
+
+it.effect("refuses external Paperclip messages but accepts trusted wakes and ordinary sends", () =>
+  Effect.gen(function* () {
+    const harness = makeHarness();
+    const files = ServerConfig.layerTest(process.cwd(), { prefix: "t3-paperclip-intake-" }).pipe(
+      Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    );
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const rootThreadId = ThreadId.make("paperclip-intake");
+      yield* launches.launch({
+        ...launchInput({ command: "paperclip-intake-create", thread: rootThreadId }),
+        paperclipPolicy: {
+          rootThreadId,
+          projectId,
+          primary: modelSelection,
+          workspaceRoot: project.workspaceRoot,
+          projectUpdatedAt: project.updatedAt,
+        },
+      });
+      const ordinary = yield* launches.launch(
+        launchInput({ command: "ordinary-intake-create", thread: "ordinary-intake" }),
+      );
+      const message = {
+        type: "message.dispatch",
+        threadId: rootThreadId,
+        commandId: CommandId.make("paperclip-intake-external"),
+        messageId: MessageId.make("paperclip-intake-external"),
+        text: "Continue the task",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "start_immediately" },
+      } as const;
+      const refused = yield* dispatchIntakeCommand(message).pipe(Effect.flip);
+      assert.equal(refused._tag, "OrchestratorCommandRejectedError");
+      if (refused._tag === "OrchestratorCommandRejectedError")
+        assert.include(String(refused.cause), "signed continuation admission");
+      assert.lengthOf((yield* threads.getThreadProjection(rootThreadId)).runs, 0);
+
+      const internal = {
+        ...message,
+        commandId: CommandId.make("paperclip-intake-internal"),
+        messageId: MessageId.make("paperclip-intake-internal"),
+        createdBy: "agent",
+        creationSource: "server",
+        dispatchMode: { type: "queue_after_active" },
+        notification: {
+          source: { kind: "system" },
+          outcome: "updated",
+          summary: "Task completed",
+        },
+      } as const;
+      const spoofed = yield* threads.dispatch(internal).pipe(Effect.flip);
+      assert.equal(spoofed._tag, "OrchestratorCommandRejectedError");
+      const wake = yield* threads
+        .dispatch(internal)
+        .pipe(Effect.provideService(AuthorizedMessageThread, rootThreadId));
+      assert.isTrue(wake.storedEvents.some(({ event }) => event.type === "run.created"));
+      const sent = yield* dispatchIntakeCommand({ ...message, threadId: ordinary.threadId });
+      assert.isTrue(sent.storedEvents.some(({ event }) => event.type === "run.created"));
+    }).pipe(Effect.provide(Layer.mergeAll(harness.layer, files)));
   }),
 );
 

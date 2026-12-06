@@ -18,6 +18,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -35,6 +36,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { expandHomePath } from "../os-jank.ts";
+import { admissionHeader } from "../orchestration-v2/PaperclipDispatchPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
@@ -223,17 +225,22 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
       schema: S,
     ): Effect.fn.Return<
       S["Type"],
-      ThreadServerUnreachableError | ThreadToolFailedError | ThreadToolMissingError
+      | ThreadServerUnreachableError
+      | ThreadToolFailedError
+      | ThreadToolMissingError
+      | ThreadUsageError
     > {
       const raw = yield* session.call(tool, args).pipe(
         Effect.mapError((cause) =>
-          cause.rpcError === undefined
-            ? new ThreadServerUnreachableError({ origin, cause })
-            : // Effect's MCP server words an unknown or hidden tool exactly this way.
-              cause.rpcError.code === -32602 &&
-                cause.rpcError.message === `Tool '${tool}' not found`
-              ? new ThreadToolMissingError({ tool })
-              : new ThreadToolFailedError({ tool, detail: rpcErrorDetail(cause.rpcError) }),
+          cause.paperclipAdmission === true
+            ? new ThreadUsageError({ detail: cause.message })
+            : cause.rpcError === undefined
+              ? new ThreadServerUnreachableError({ origin, cause })
+              : // Effect's MCP server words an unknown or hidden tool exactly this way.
+                cause.rpcError.code === -32602 &&
+                  cause.rpcError.message === `Tool '${tool}' not found`
+                ? new ThreadToolMissingError({ tool })
+                : new ThreadToolFailedError({ tool, detail: rpcErrorDetail(cause.rpcError) }),
         ),
       );
       const result = yield* decodeToolResult(raw).pipe(Effect.mapError(() => unexpected(tool)));
@@ -257,9 +264,63 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
     readonly baseDir: Option.Option<string>;
     readonly json: boolean;
     readonly clientLabel?: string;
+    readonly admission?: Option.Option<string>;
   },
   run: (tools: ThreadTools) => Effect.Effect<A, E, R>,
 ) {
+  // Provider subprocesses already have a scoped client. Do not initialize owner auth there.
+  const inherited = yield* Config.all({
+    piEndpoint: Config.option(Config.String("T3_MCP_URL")),
+    piToken: Config.option(Config.String("T3_MCP_BEARER_TOKEN")),
+    acpEndpoint: Config.option(Config.String("T3_ACP_MCP_ENDPOINT")),
+    acpAuthorization: Config.option(Config.String("T3_ACP_MCP_AUTHORIZATION")),
+    threadId: Config.option(Config.String("T3CODE_THREAD_ID")),
+    acpNode: Config.option(Config.String("T3_ACP_MCP_NODE")),
+    acpEntrypoint: Config.option(Config.String("T3_ACP_MCP_ENTRYPOINT")),
+    acpCall: Config.option(Config.String("T3_ACP_MCP_CALL")),
+  });
+  const pi = Option.isSome(inherited.piEndpoint) || Option.isSome(inherited.piToken);
+  const acp =
+    Option.isSome(inherited.acpEndpoint) ||
+    Option.isSome(inherited.acpAuthorization) ||
+    Option.isSome(inherited.acpNode) ||
+    Option.isSome(inherited.acpEntrypoint) ||
+    Option.isSome(inherited.acpCall);
+  if (pi || acp || Option.isSome(inherited.threadId)) {
+    const endpoint = Option.getOrUndefined(acp ? inherited.acpEndpoint : inherited.piEndpoint);
+    const authorization = acp
+      ? Option.getOrUndefined(inherited.acpAuthorization)
+      : Option.map(inherited.piToken, (token) => `Bearer ${token}`).pipe(Option.getOrUndefined);
+    const url = endpoint === undefined ? null : URL.parse(endpoint);
+    if (
+      (pi && acp) ||
+      url === null ||
+      authorization === undefined ||
+      !/^Bearer [a-z0-9._~+/-]+=*$/i.test(authorization) ||
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.username !== "" ||
+      url.password !== ""
+    ) {
+      return yield* new ThreadUsageError({
+        detail:
+          "A provider session requires one complete scoped MCP credential pair: T3_MCP_URL and T3_MCP_BEARER_TOKEN, or T3_ACP_MCP_ENDPOINT and T3_ACP_MCP_AUTHORIZATION.",
+      });
+    }
+    if (flags.admission !== undefined && Option.isSome(flags.admission)) {
+      return yield* new ThreadUsageError({
+        detail: "Paperclip admission must be used outside a provider's scoped MCP session.",
+      });
+    }
+    return yield* mcpToolSession({
+      endpoint: url.href,
+      authorization,
+      clientName: "t3-thread-cli",
+    }).pipe(
+      Effect.mapError((cause) => new ThreadServerUnreachableError({ origin: url.origin, cause })),
+      Effect.flatMap((session) => run(makeThreadTools(session, url.origin))),
+      Effect.scoped,
+    );
+  }
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
   const minimumLogLevel = flags.json ? "Error" : config.logLevel;
@@ -269,6 +330,17 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
       return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
     }
     const origin = runtimeState.value.origin;
+    const file = flags.admission === undefined ? undefined : Option.getOrUndefined(flags.admission);
+    const admission =
+      file === undefined
+        ? undefined
+        : (yield* FileSystem.FileSystem.pipe(
+            Effect.flatMap((fs) => fs.readFileString(file)),
+            Effect.mapError(
+              () =>
+                new ThreadUsageError({ detail: "Could not read the Paperclip admission file." }),
+            ),
+          )).trim();
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const issued = yield* Effect.acquireRelease(
       environmentAuth.issueMcpClientSession({
@@ -286,7 +358,22 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
       endpoint: new URL("/mcp", origin).href,
       authorization: `Bearer ${issued.token}`,
       clientName: "t3-thread-cli",
-    }).pipe(Effect.mapError((cause) => new ThreadServerUnreachableError({ origin, cause })));
+      ...(admission === undefined
+        ? {}
+        : {
+            requirePaperclipAdmission: true,
+            headersForTool: (tool: string) =>
+              tool === "t3_thread_launch" || tool === "t3_thread_send"
+                ? { [admissionHeader]: admission }
+                : undefined,
+          }),
+    }).pipe(
+      Effect.mapError((cause) =>
+        cause.paperclipAdmission === true
+          ? new ThreadUsageError({ detail: cause.message })
+          : new ThreadServerUnreachableError({ origin, cause }),
+      ),
+    );
     return yield* run(makeThreadTools(session, origin));
   }).pipe(
     Effect.scoped,
@@ -963,6 +1050,10 @@ const threadStartCommand = Command.make("start", {
     Flag.withDescription("Branch name for the new worktree."),
     Flag.optional,
   ),
+  admission: Flag.String("admission").pipe(
+    Flag.withDescription("Read a signed Paperclip launch admission from this file."),
+    Flag.optional,
+  ),
   outputSchema: outputSchemaFlag,
   wait: waitFlag,
   json: jsonFlag,
@@ -1015,6 +1106,10 @@ const threadSendCommand = Command.make("send", {
   ...projectLocationFlags,
   thread: threadArgument,
   message: messageArgument,
+  admission: Flag.String("admission").pipe(
+    Flag.withDescription("Read a signed Paperclip continuation admission from this file."),
+    Flag.optional,
+  ),
   outputSchema: outputSchemaFlag,
   wait: waitFlag,
   json: jsonFlag,
@@ -1132,7 +1227,7 @@ const threadTagCommand = Command.make("tag", {
     Effect.gen(function* () {
       const threadId = yield* decodeThreadId(flags.thread);
       yield* withThreadTools(
-        flags,
+        { ...flags, json: false },
         Effect.fn("cli.thread.tag")(function* (tools) {
           yield* tools.call(
             "t3_thread_organize",

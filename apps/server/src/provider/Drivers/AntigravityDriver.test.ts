@@ -33,6 +33,7 @@ import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
+import { discoverAntigravitySkills } from "./AntigravitySkills.ts";
 import {
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
   resolveAntigravityInstanceDirectories,
@@ -412,6 +413,96 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       expect(yield* h.instance.orchestrationAdapter.getFleetixPoolQuotaRoute!()).toBeUndefined();
       expect(h.launches).toHaveLength(0);
     }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "preserves user rules and skills in the private Paperclip home without reusing hooks",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixtureHome = yield* fs.makeTempDirectoryScoped();
+        const userGemini = path.join(fixtureHome, ".gemini");
+        const rules = [
+          ["AGENTS.md", "# Agent rules"],
+          ["GEMINI.md", "# Gemini rules"],
+        ] as const;
+        yield* fs.makeDirectory(path.join(userGemini, "config"), { recursive: true });
+        for (const [file, text] of rules) {
+          yield* fs.writeFileString(path.join(userGemini, file), text);
+        }
+        const relativeSkillDir = path.join(userGemini, "team-skills", "relative-paperclip-skill");
+        yield* fs.makeDirectory(relativeSkillDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(relativeSkillDir, "SKILL.md"),
+          "---\nname: relative-paperclip-skill\ndescription: Relative skill from user home\n---\n# Relative skill\n",
+        );
+        const userSkillsManifest = path.join(userGemini, "config", "skills.json");
+        yield* fs.writeFileString(
+          userSkillsManifest,
+          JSON.stringify({ entries: [{ path: "../team-skills" }] }),
+        );
+        const h = yield* makeHarness({
+          environment: [{ name: "HOME", value: fixtureHome }],
+        });
+        yield* h.fs.makeDirectory(h.path.join(h.profileDirectory, "config"), { recursive: true });
+        const ordinaryHooks = h.path.join(h.profileDirectory, "config", "hooks.json");
+        yield* h.fs.writeFileString(ordinaryHooks, '{"marker":"ordinary hooks"}');
+        const threadId = ThreadId.make("thread-antigravity-paperclip-profile");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: yield* h.fs.makeTempDirectoryScoped(),
+          disableNativeSubagents: true,
+        });
+        const modelSelection = { instanceId: h.instance.instanceId, model: "gemini-test-low" };
+        const session = yield* h.instance.orchestrationAdapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            "provider-session-antigravity-paperclip-profile",
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+        expect(yield* h.fs.readLink(h.path.join(h.profileDirectory, "config", "skills.json"))).toBe(
+          userSkillsManifest,
+        );
+        const privateHome = h.launches.findLast((launch) => launch.tempDirectory)?.profileDirectory;
+        expect(privateHome).toBeDefined();
+        expect(privateHome).not.toBe(h.profileDirectory);
+        for (const [file, text] of rules) {
+          expect(yield* h.fs.readFileString(h.path.join(privateHome!, file))).toBe(text);
+        }
+        expect(
+          JSON.parse(
+            yield* h.fs.readFileString(h.path.join(privateHome!, "config", "skills.json")),
+          ),
+        ).toEqual({
+          inherits: [{ path: path.resolve(userSkillsManifest) }],
+        });
+        // Probe discovery using the mirrored manifest inside privateHome as the user's .gemini root.
+        const probeHome = yield* h.fs.makeTempDirectoryScoped();
+        yield* h.fs.makeDirectory(h.path.join(probeHome, ".gemini", "config"), { recursive: true });
+        yield* h.fs.writeFileString(
+          h.path.join(probeHome, ".gemini", "config", "skills.json"),
+          yield* h.fs.readFileString(h.path.join(privateHome!, "config", "skills.json")),
+        );
+        const discovered = yield* discoverAntigravitySkills({
+          cwd: runtimePolicy.cwd!,
+          userHome: probeHome,
+          profileDirectory: privateHome!,
+        });
+        expect(discovered.map((skill) => skill.name)).toContain("relative-paperclip-skill");
+        const denyHook = yield* h.fs.readFileString(
+          h.path.join(privateHome!, "config", "hooks.json"),
+        );
+        expect(denyHook).toContain("m3-paperclip-no-native-dispatch");
+        expect(denyHook).toContain("start_subagent");
+        expect(denyHook).toContain("Use M3 delegate_task for Paperclip child work.");
+        expect(denyHook).not.toContain("ordinary hooks");
+        expect(yield* h.fs.readFileString(ordinaryHooks)).toBe('{"marker":"ordinary hooks"}');
+      }),
   );
 
   it.effect.skipIf(windowsHost)(

@@ -15,6 +15,7 @@ import { type ModelEligibility } from "../usage/cliproxyApi.ts";
 import { parseFutureResetAt, UsageLimitModelEligibility } from "../usage/UsageLimitSources.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { AuthorizedMessageThread } from "./PaperclipDispatchPolicy.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isUsageLimitCircuitBroken, MAX_OVERDUE_ARM_MS } from "./usageLimitRecoveryPolicy.ts";
 
@@ -355,7 +356,9 @@ const makeSweep = Effect.gen(function* () {
             limitRecovery: command.limitRecovery,
           });
         } else {
-          yield* threads.dispatch(command);
+          yield* threads
+            .dispatch(command)
+            .pipe(Effect.provideService(AuthorizedMessageThread, command.threadId));
         }
       }).pipe(onFailure);
     }

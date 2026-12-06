@@ -4,6 +4,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type OrchestrationV2ServerCommand as OrchestrationCommand,
+  type OrchestrationV2PaperclipPolicy,
   PullRequestOperationError,
   type OrchestrationProjectShell,
   type PullRequestActionInput,
@@ -40,6 +41,7 @@ import * as PullRequestWatchService from "../../../pullRequest/PullRequestWatchS
 import * as PullRequestReviewGuideService from "../../../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../../../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpClientInput from "../../McpClientInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -148,6 +150,7 @@ function makeLink(
 
 interface HarnessOptions {
   readonly thread?: PullRequestTestThread | null;
+  readonly paperclipPolicy?: OrchestrationV2PaperclipPolicy;
   readonly project?: OrchestrationProjectShell | null;
   readonly reject?: (command: OrchestrationCommand) => string | null;
   readonly projects?: ReadonlyArray<OrchestrationProjectShell>;
@@ -219,7 +222,15 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     Layer.mock(GitManager.GitManager)(options.git ?? {}),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
     ServerSettings.layerTest({}, options.managedPolicy),
-    McpToolAccessTestkit.liveThreadsLayer,
+    options.paperclipPolicy === undefined
+      ? McpToolAccessTestkit.liveThreadsLayer
+      : Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (threadId) =>
+            Effect.succeed({
+              ...McpToolAccessTestkit.liveThreadShell(threadId),
+              paperclipPolicy: options.paperclipPolicy,
+            }),
+        }),
   );
   const toolkit = yield* PullRequestsToolkit.pipe(
     Effect.provide(
@@ -780,6 +791,34 @@ describe("pull request guide tools", () => {
       expect(result.guides[0]?.detail).toContain("not a recognised pull request URL");
       expect(result.guides[1]?.detail).toContain("Pass either url");
       expect((yield* Ref.get(harness.guideRequests)).map((ref) => ref.number)).toEqual([5]);
+    }),
+  );
+
+  it.effect("denies Paperclip guide generation locally and on peers but permits lookup", () =>
+    Effect.gen(function* () {
+      const thread = makeThread([]);
+      const harness = yield* makeHarness({
+        thread,
+        paperclipPolicy: {
+          rootThreadId: thread.id,
+          projectId: thread.projectId,
+          projectUpdatedAt: thread.updatedAt,
+          workspaceRoot: "/checkout",
+          primary: thread.modelSelection,
+        },
+      });
+      const ref = { url: "https://github.com/t3tools/t3code/pull/12" };
+      for (const target of [{}, { environmentId: EnvironmentId.make("linked") }]) {
+        const error = yield* harness
+          .call("write_pull_request_guides", { ...target, pullRequests: [ref] })
+          .pipe(Effect.flip);
+        expect(error).toMatchObject({
+          code: "capability_denied",
+          message: expect.stringContaining("Paperclip"),
+        });
+      }
+      expect(yield* Ref.get(harness.guideRequests)).toEqual([]);
+      expect(yield* harness.call("read_pull_request_guide", ref)).toMatchObject(NO_GUIDE);
     }),
   );
 

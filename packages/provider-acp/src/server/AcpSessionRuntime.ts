@@ -1200,6 +1200,10 @@ export class AcpSessionRuntime extends Context.Service<
       options?: {
         readonly dispatched?: Deferred.Deferred<void>;
         readonly released?: Deferred.Deferred<void>;
+        readonly requiredSelection?: {
+          readonly model: string;
+          readonly thoughtLevel: string | undefined;
+        };
         readonly withDispatch?: <A>(
           enqueue: Effect.Effect<A>,
         ) => Effect.Effect<A, EffectAcpErrors.AcpError>;
@@ -3011,14 +3015,39 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                         .prompt(requestPayload)
                         .pipe(Effect.provideService(EffectAcpProtocol.AcpOutgoingQueued, queued)),
                     );
+                    const required = promptOptions?.requiredSelection;
+                    const checkedRequest =
+                      required === undefined
+                        ? request
+                        : Effect.gen(function* () {
+                            // Legacy session/set_model acknowledgements do not report an effective model.
+                            const current = yield* SubscriptionRef.get(configOptionsRef);
+                            const model = findModelConfigOption(current)?.currentValue;
+                            const thought = findSessionConfigOption(current, "thought_level");
+                            if (model !== required.model) {
+                              return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+                                `Exact ACP model required: requested ${required.model}, got ${model ?? "missing"}.`,
+                              );
+                            }
+                            if (
+                              required.thoughtLevel === undefined ||
+                              thought?.type !== "select" ||
+                              thought.currentValue !== required.thoughtLevel
+                            ) {
+                              return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+                                `Exact ACP thought_level required: requested ${required.thoughtLevel ?? "missing"}, got ${thought?.currentValue ?? "missing"}.`,
+                              );
+                            }
+                            return yield* request;
+                          });
                     const dispatch = promptOptions?.withDispatch;
                     const fiber = yield* (
                       dispatch === undefined
-                        ? request
+                        ? checkedRequest
                         : dispatch(
                             Effect.uninterruptibleMask((restoreDispatch) =>
                               Effect.gen(function* () {
-                                const fiber = yield* Effect.forkChild(request);
+                                const fiber = yield* Effect.forkChild(checkedRequest);
                                 yield* restoreDispatch(awaitPromptQueued({ fiber, queued })).pipe(
                                   // Stop the sender before an interrupted dispatch releases the route.
                                   Effect.onInterrupt(() => Fiber.interrupt(fiber)),

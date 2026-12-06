@@ -191,6 +191,7 @@ import {
   runtimeModeCeilingRefusal,
   threadsStartingWork,
 } from "./DispatchModeLimit.ts";
+import * as Paperclip from "./PaperclipDispatchPolicy.ts";
 import {
   applyToProjection,
   emptyProjection,
@@ -1728,6 +1729,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
+  // Distinct from thread locks: automatic queue processing can already hold a descendant's lock.
+  const paperclipCapacity = yield* KeyedLock.make<ThreadId>();
   // Read once: the policy is fixed for the server's life, and dispatch takes it as an input.
   const { managedPolicy } = serverSettings;
   const runtimeModeCeiling: RuntimeModeCeiling | undefined =
@@ -4234,6 +4237,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       activeProviderThreadId: null,
       pullRequests: [],
       ...(command.linkOrigin === undefined ? {} : { linkOrigin: command.linkOrigin }),
+      ...(command.paperclipPolicy === undefined
+        ? {}
+        : { paperclipPolicy: command.paperclipPolicy }),
       // Only stamped work names a remote parent, so a client cannot claim one.
       ...(command.linkOrigin === undefined || command.delegatedFrom === undefined
         ? {}
@@ -4602,6 +4608,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Thread ${command.threadId} is deleted.`,
+      });
+    }
+    if (
+      ((command.type === "thread.model-selection.set" || command.type === "provider.switch") &&
+        !Paperclip.allowedThreadSelection(thread, command.modelSelection)) ||
+      (thread.paperclipPolicy !== undefined &&
+        command.type === "thread.metadata.update" &&
+        command.worktreePath !== undefined &&
+        command.worktreePath !== thread.worktreePath)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Paperclip policy does not allow this model or checkout change.",
       });
     }
     if (
@@ -6246,6 +6266,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     // Read under the source's lock; validate the modes copied here, not an earlier read.
     yield* refuseAboveDispatchModeLimit(command, command.sourceThreadId, sourceProjection.thread);
+    if (sourceProjection.thread.paperclipPolicy !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Paperclip threads cannot be forked outside their dispatch policy.",
+      });
+    }
     if (sourceProjection.thread.deletedAt !== null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -10348,6 +10375,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Parent node ${command.parentNodeId} is not part of active run ${parentRun.id}.`,
         });
       }
+      const paperclipPolicy = parentProjection.thread.paperclipPolicy;
+      if (paperclipPolicy !== undefined) {
+        if (
+          !Paperclip.allowedChild(command.modelSelection) ||
+          command.workspaceStrategy !== undefined
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Paperclip tasks require an allowed OMP child tuple and the admitted checkout.",
+          });
+        }
+      }
 
       const targetAdapter = yield* providerAdapters.get(command.modelSelection.instanceId).pipe(
         Effect.mapError(
@@ -10518,7 +10558,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
       } satisfies Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
-      yield* dispatchMessage(childMessageCommand, events, effects);
+      const startChild = dispatchMessage(childMessageCommand, events, effects);
+      yield* paperclipPolicy === undefined
+        ? startChild
+        : startChild.pipe(Effect.provideService(Paperclip.AuthorizedMessageThread, childThreadId));
 
       const childProjection = yield* getProjectionWithPendingEvents(childThreadId, events);
       const childRun = childProjection.runs[0];
@@ -11853,6 +11896,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? ("cancelled" as const)
           : ("completed" as const);
       const replies: string[] = [];
+      const hasSuppliedAnswer =
+        answers !== undefined ||
+        (command.attachmentsByQuestionId !== undefined &&
+          Object.keys(command.attachmentsByQuestionId).length > 0);
+      if (
+        runtimeRequest.responseCapability.type === "message" &&
+        (resolvedNodeStatus !== "cancelled" || hasSuppliedAnswer)
+      ) {
+        const thread = yield* projectionStore
+          .getThread(command.threadId)
+          .pipe(mapDispatchError(command));
+        if (
+          thread.paperclipPolicy !== undefined &&
+          (yield* Paperclip.AuthorizedMessageThread) !== command.threadId
+        ) {
+          return yield* new OrchestratorCommandRejectedError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Sending to a Paperclip thread requires its signed continuation admission.",
+          });
+        }
+      }
       if (
         runtimeRequest.responseCapability.type === "message" &&
         resolvedNodeStatus !== "cancelled"
@@ -16829,7 +16894,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               threadId: commandThreadId(command),
               commandType: command.type,
               rejectedAt,
-              error: cause instanceof Error ? cause.message : String(cause),
+              error:
+                command.type === "delegated_task.request" &&
+                cause._tag === "OrchestratorDispatchError" &&
+                typeof cause.cause === "string"
+                  ? cause.cause
+                  : cause instanceof Error
+                    ? cause.message
+                    : String(cause),
             })
             .pipe(
               Effect.mapError(
@@ -16901,7 +16973,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
-    const committed = yield* eventSink
+    const commit = eventSink
       .commitCommand({
         commandId: command.commandId,
         threadId: commandThreadId(command),
@@ -16938,6 +17010,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+    // Queued runs (including holds) already reserve a slot. Automatic starts only consume
+    // that reservation; a command that enqueues or reactivates a descendant needs one first.
+    const activation = plan.events.find(
+      (event) =>
+        (event.type === "run.created" || event.type === "run.updated") &&
+        (event.payload.status === "queued" || isActiveRun(event.payload)),
+    );
+    const root =
+      activation === undefined
+        ? undefined
+        : (yield* findThread(commandThreadId(command)))?.paperclipPolicy?.rootThreadId;
+    const committed =
+      root === undefined || activation === undefined || root === activation.threadId
+        ? yield* commit
+        : yield* paperclipCapacity.withLock(
+            root,
+            Effect.gen(function* () {
+              const active = yield* projectionStore
+                .countActiveChildTree(root, Paperclip.maxChildren, activation.threadId)
+                .pipe(mapDispatchError(command));
+              if (active >= Paperclip.maxChildren) {
+                const receipt = yield* eventSink
+                  .commitRejectedCommand({
+                    commandId: command.commandId,
+                    threadId: commandThreadId(command),
+                    commandType: command.type,
+                    rejectedAt: yield* DateTime.now,
+                    error: `This Paperclip root already has ${Paperclip.maxChildren} active children.`,
+                  })
+                  .pipe(mapDispatchError(command));
+                // A receipt with this ID from another thread still goes through the
+                // usual conflict handling; an accepted receipt supplies the original events.
+                if (receipt.status === "accepted") return yield* commit;
+                return { receipt, storedEvents: [], committed: false };
+              }
+              return yield* commit;
+            }),
+          );
 
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
@@ -17036,7 +17146,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const dispatch = threadDispatch.withLock(
       commandThreadId(command),
-      dispatchWithReceiptEffect(command),
+      Effect.gen(function* () {
+        if (
+          command.type === "delegated_task.request" &&
+          (yield* Paperclip.AuthorizedDelegationParent) !== command.parentThreadId &&
+          (yield* findThread(command.parentThreadId))?.paperclipPolicy !== undefined
+        ) {
+          return yield* new OrchestratorCommandRejectedError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Paperclip delegation requires the parent thread's authenticated MCP session.",
+          });
+        }
+        if (
+          (command.type === "message.dispatch" ||
+            command.type === "queued-run.edit" ||
+            (command.type === "thread.metadata.update" && command.continuation !== undefined)) &&
+          (yield* Paperclip.AuthorizedMessageThread) !== command.threadId &&
+          (yield* findThread(command.threadId))?.paperclipPolicy !== undefined
+        ) {
+          return yield* new OrchestratorCommandRejectedError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Sending to a Paperclip thread requires its signed continuation admission.",
+          });
+        }
+        return yield* dispatchWithReceiptEffect(command);
+      }),
     );
     // A fork holds its source's lock, so a source deletion and its fork never interleave. A
     // parent's lock comes before its side chats' locks. A side chat fork from a side chat or a

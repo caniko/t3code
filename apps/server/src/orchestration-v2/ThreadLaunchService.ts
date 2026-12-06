@@ -12,6 +12,7 @@ import {
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2WorkflowOrigin,
   type OrchestrationV2LinkOrigin,
+  type OrchestrationV2PaperclipPolicy,
   type OrchestrationV2ProviderThreadNativeMetadata,
   type OrchestrationV2ThreadProjection,
   type ProviderDriverKind,
@@ -50,6 +51,7 @@ import {
   formatGeneratedBranchName,
   isTemporaryWorktreeBranch,
 } from "@t3tools/shared/git";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
@@ -69,6 +71,7 @@ import type * as Orchestrator from "./Orchestrator.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
+import { AuthorizedMessageThread } from "./PaperclipDispatchPolicy.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -129,6 +132,7 @@ export interface ThreadLaunchInput {
   readonly creationSource: OrchestrationV2CreationSource;
   /** The linked environment this launch is for, if one asked for it. */
   readonly linkOrigin?: OrchestrationV2LinkOrigin;
+  readonly paperclipPolicy?: OrchestrationV2PaperclipPolicy;
   /** The parent there, when that environment's agent delegated this as a task. */
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
   /** The workflow run this thread is an agent step of. */
@@ -1517,7 +1521,9 @@ const make = Effect.gen(function* () {
         }
 
         const workspaceStrategy: ThreadLaunchWorkspaceStrategy =
-          input.workspaceStrategy.type === "root" && Option.isNone(launchReceipt)
+          input.paperclipPolicy === undefined &&
+          input.workspaceStrategy.type === "root" &&
+          Option.isNone(launchReceipt)
             ? Option.match(
                 yield* managedFolders
                   .folderForThread({
@@ -1585,6 +1591,9 @@ const make = Effect.gen(function* () {
                   ? {}
                   : { importedNativeThread: input.importedNativeThread }),
                 ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
+                ...(input.paperclipPolicy === undefined
+                  ? {}
+                  : { paperclipPolicy: input.paperclipPolicy }),
                 ...(input.delegatedFrom === undefined
                   ? {}
                   : { delegatedFrom: input.delegatedFrom }),
@@ -1613,6 +1622,26 @@ const make = Effect.gen(function* () {
         if (committedThread?.projectId !== input.projectId) {
           return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
         }
+        const admission = input.paperclipPolicy;
+        const committedPolicy = committedThread.paperclipPolicy;
+        if (
+          admission !== undefined &&
+          (threadId !== admission.rootThreadId ||
+            committedThread.worktreePath !== null ||
+            committedPolicy === undefined ||
+            committedPolicy.rootThreadId !== threadId ||
+            committedPolicy.projectId !== admission.projectId ||
+            committedPolicy.projectUpdatedAt !== admission.projectUpdatedAt ||
+            committedPolicy.workspaceRoot !== admission.workspaceRoot ||
+            !modelSelectionsEqual(committedPolicy.primary, admission.primary) ||
+            !modelSelectionsEqual(committedThread.modelSelection, admission.primary))
+        ) {
+          return yield* mapError(
+            input,
+            "create-thread",
+            threadId,
+          )("A Paperclip launch retry must match the admitted thread.");
+        }
         let runId: RunId | null = null;
         let messageSequence: number | undefined;
         let messageWasAlreadyAccepted = false;
@@ -1636,6 +1665,10 @@ const make = Effect.gen(function* () {
                 creationSource: input.creationSource,
               })
               .pipe(
+                Effect.provideService(
+                  AuthorizedMessageThread,
+                  admission === undefined ? undefined : committedPolicy?.rootThreadId,
+                ),
                 // An agent's launch can land on a thread that a replay, or a concurrent
                 // launch with the same key, created with broader modes. The orchestrator
                 // refuses the message under the thread's lock; the user's own clients

@@ -496,6 +496,16 @@ const OrchestrationV2LastTitleRegeneration = Schema.Struct({
   completedAt: Schema.DateTimeUtc,
 });
 
+/** Server-stamped provenance, persisted so retries and restarts keep the same dispatch policy. */
+export const OrchestrationV2PaperclipPolicy = Schema.Struct({
+  rootThreadId: ThreadId,
+  projectId: ProjectId,
+  projectUpdatedAt: TrimmedNonEmptyString,
+  workspaceRoot: TrimmedNonEmptyString,
+  primary: ModelSelection,
+});
+export type OrchestrationV2PaperclipPolicy = typeof OrchestrationV2PaperclipPolicy.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -515,6 +525,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
+  paperclipPolicy: Schema.optional(OrchestrationV2PaperclipPolicy),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   lineage: OrchestrationV2AppThreadLineage,
@@ -2426,6 +2437,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
+  paperclipPolicy: Schema.optional(OrchestrationV2PaperclipPolicy),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   latestRunId: Schema.NullOr(RunId),
@@ -3327,6 +3339,8 @@ export const OrchestrationV2Command = Schema.Union([
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
+    /** Only the server stamps provenance from a verified Paperclip launch. */
+    paperclipPolicy: Schema.optional(OrchestrationV2PaperclipPolicy),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */

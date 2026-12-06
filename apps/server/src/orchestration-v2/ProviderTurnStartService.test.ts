@@ -483,6 +483,7 @@ function makeLocalCommandHarness(input: {
   readonly worktreePath?: string;
   readonly worktreesDir?: string;
   readonly workspaceRoot?: string;
+  readonly legacyParent?: OrchestrationV2ThreadProjection["thread"];
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
@@ -1404,6 +1405,8 @@ function makeLocalCommandHarness(input: {
             } as never),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          findThread: (id) =>
+            Effect.succeed(input.legacyParent?.id === id ? input.legacyParent : null),
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
           getThreadRecords,
           getTurnStartContext,
@@ -1481,6 +1484,47 @@ function makeLocalCommandHarness(input: {
     }).pipe(Effect.provide(layer)),
   };
 }
+
+effectIt.effect(
+  "does not start an old unscoped child receipt under an admitted Paperclip root",
+  () =>
+    Effect.gen(function* () {
+      const rootThreadId = ThreadId.make("old-receipt-paperclip-parent");
+      const harness = makeLocalCommandHarness({
+        text: "Old child prompt",
+        legacyParent: {
+          id: rootThreadId,
+          paperclipPolicy: {
+            rootThreadId,
+            projectId: ProjectId.make("paperclip-project"),
+            projectUpdatedAt: "test-revision",
+            workspaceRoot: "/checkout",
+            primary: {
+              instanceId: ProviderInstanceId.make("antigravity"),
+              model: "gemini-4-neon",
+              options: [{ id: "thought_level", value: "high" }],
+            },
+          },
+        } as unknown as OrchestrationV2ThreadProjection["thread"],
+      });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: rootThreadId,
+            rootThreadId,
+            relationshipToParent: "subagent",
+          },
+        },
+      });
+      yield* harness.start;
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.projection().runs[0]?.status).toBe("failed");
+    }),
+);
 
 function layerStartEffectWorker(
   harness: ReturnType<typeof makeLocalCommandHarness>,

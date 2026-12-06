@@ -99,6 +99,8 @@ import {
   delegatedTaskProgress,
   delegatedTaskReportRuns,
 } from "@t3tools/provider-core/server/subagentProjection";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import * as Paperclip from "../orchestration-v2/PaperclipDispatchPolicy.ts";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -2966,8 +2968,13 @@ const make = Effect.gen(function* () {
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
-        yield* requireCapability(callerScope);
-        const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        const { parent, scope } = yield* loadThreadCaller(callerScope, "delegate_task");
+        if (parent.thread.paperclipPolicy !== undefined) {
+          return yield* failure(
+            "capability_denied",
+            "Paperclip tasks must stay in the admitted checkout.",
+          );
+        }
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
@@ -2978,6 +2985,50 @@ const make = Effect.gen(function* () {
           : readTask(scope, taskId, false, true);
       }
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+      const scoped = parent.thread.paperclipPolicy !== undefined;
+      const key = yield* requestKey(input.clientRequestId);
+      const commandId = stableCommandId({ scope, requestKey: key, operation: "delegate-task" });
+      const delegationFailure = (error: unknown) =>
+        failure(
+          "orchestration_error",
+          `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+        );
+      if (scoped) {
+        const receipt = yield* threadManagement
+          .getCommandReceipt(commandId)
+          .pipe(Effect.mapError(delegationFailure));
+        if (Option.isSome(receipt)) {
+          if (receipt.value.status === "rejected") {
+            return yield* delegationFailure({
+              detail: receipt.value.error ?? "Previously rejected.",
+            });
+          }
+          return yield* readTask(scope, derive.delegatedTaskNode({ commandId }));
+        }
+      }
+      const isRetryOfAcceptedDelegation =
+        !scoped && (yield* threadManagement.hasReceipt(commandId));
+      if (
+        scoped &&
+        (input.target?.providerInstanceId === undefined ||
+          input.target.model === undefined ||
+          !Paperclip.allowedChild({
+            instanceId: input.target.providerInstanceId,
+            model: input.target.model,
+            ...(input.target.options === undefined ? {} : { options: input.target.options }),
+          }))
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Paperclip delegates require an explicit allowed OMP Sol or Astra tuple.",
+        );
+      }
+      if (scoped && input.isolation === "worktree") {
+        return yield* failure(
+          "capability_denied",
+          "Paperclip tasks must stay in the admitted checkout.",
+        );
+      }
       if (
         input.target?.projectId !== undefined &&
         input.target.projectId !== parent.thread.projectId
@@ -3001,13 +3052,6 @@ const make = Effect.gen(function* () {
         );
       }
       const providers = yield* loadProviders;
-      const key = yield* requestKey(input.clientRequestId);
-      const commandId = stableCommandId({
-        scope,
-        requestKey: key,
-        operation: "delegate-task",
-      });
-      const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       const target = yield* resolveTargetRechecking({
         parent,
         target: input.target,
@@ -3016,6 +3060,12 @@ const make = Effect.gen(function* () {
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
+      if (scoped && !Paperclip.allowedChild(target.modelSelection)) {
+        return yield* failure(
+          "invalid_request",
+          "The resolved model is not allowed for Paperclip delegates.",
+        );
+      }
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -3106,13 +3156,14 @@ const make = Effect.gen(function* () {
               completionWake: input.mode === "wait" ? "settled_only" : "always",
             })
             .pipe(
+              Effect.provideService(
+                Paperclip.AuthorizedDelegationParent,
+                scoped ? parent.thread.id : undefined,
+              ),
               Effect.mapError((error) =>
                 error._tag === "ThreadManagementProviderInstanceDisabledError"
                   ? threadManagementFailure(error)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
+                  : delegationFailure(error),
               ),
             );
           const taskEvent = result.storedEvents.find(
@@ -3127,12 +3178,14 @@ const make = Effect.gen(function* () {
             );
           }
           const taskId = taskEvent.event.payload.id;
+          if (scoped && result.replayed === true) return yield* restore(readTask(scope, taskId));
           const childThreadId = taskEvent.event.payload.childThreadId;
           const childRunEvent = result.storedEvents.find(
             (stored) =>
               stored.event.type === "run.created" && stored.event.threadId === childThreadId,
           );
           if (
+            result.replayed !== true &&
             childThreadId !== null &&
             childRunEvent?.event.type === "run.created" &&
             childRunEvent.event.payload.workspacePreparation !== undefined
@@ -3802,10 +3855,42 @@ const make = Effect.gen(function* () {
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread);
 
+      const admission = scope.paperclipAdmission;
+      const policy = target.thread.paperclipPolicy;
+      if (admission !== undefined || policy !== undefined) {
+        if (
+          admission?.action !== "send" ||
+          policy === undefined ||
+          policy.rootThreadId !== target.thread.id ||
+          admission.threadId !== target.thread.id ||
+          target.thread.worktreePath !== null ||
+          admission.projectId !== policy.projectId ||
+          admission.projectUpdatedAt !== policy.projectUpdatedAt ||
+          admission.workspaceRoot !== policy.workspaceRoot ||
+          !Paperclip.matchesPrimary(admission, policy.primary) ||
+          !Paperclip.allowedThreadSelection(target.thread, target.thread.modelSelection) ||
+          !(yield* Paperclip.matchesCheckout(
+            admission,
+            yield* requireProject(target.thread.projectId),
+          ))
+        ) {
+          return yield* failure(
+            "capability_denied",
+            "Sending to a Paperclip thread requires its signed continuation admission.",
+          );
+        }
+      }
       const mode = input.mode ?? "auto";
-      const key = yield* requestKey(input.clientRequestId);
+      const key = yield* requestKey(admission?.requestId ?? input.clientRequestId);
+      const commandScope =
+        admission === undefined
+          ? scope
+          : {
+              ...scope,
+              requestNamespace: `m3-paperclip-launch-v1:${input.threadId}`,
+            };
       const messageId = stableOperationMessageId({
-        scope,
+        scope: commandScope,
         requestKey: key,
         operation: "thread-send",
       });
@@ -3813,7 +3898,7 @@ const make = Effect.gen(function* () {
         .sendToThread({
           projectId: target.thread.projectId,
           commandId: stableCommandId({
-            scope,
+            scope: commandScope,
             requestKey: key,
             operation: "thread-send",
           }),
@@ -3833,6 +3918,10 @@ const make = Effect.gen(function* () {
           creationSource: "mcp",
         })
         .pipe(
+          Effect.provideService(
+            Paperclip.AuthorizedMessageThread,
+            admission === undefined ? undefined : input.threadId,
+          ),
           Effect.mapError((error) =>
             isThreadManagementError(error)
               ? threadManagementFailure(error)

@@ -46,6 +46,8 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 
 const unrelatedProject = Option.some({
   workspaceRoot: "/nonexistent/t3-rollback-project",
@@ -404,13 +406,14 @@ it.effect.each([
 );
 
 it.effect.each([
-  { restoreFiles: true, status: "ready" },
-  { restoreFiles: false, status: "ready" },
+  { restoreFiles: true, status: "ready", paperclip: false },
+  { restoreFiles: false, status: "ready", paperclip: false },
+  { restoreFiles: false, status: "ready", paperclip: true },
   // A failed capture still pins the conversation.
-  { restoreFiles: false, status: "error" },
+  { restoreFiles: false, status: "error", paperclip: false },
 ])(
-  "holds turn starts inside the worktree during rollback with restoreFiles $restoreFiles to a $status checkpoint",
-  ({ restoreFiles, status }) =>
+  "holds turn starts inside the worktree during rollback with restoreFiles $restoreFiles to a $status checkpoint (Paperclip: $paperclip)",
+  ({ restoreFiles, status, paperclip }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -430,14 +433,33 @@ it.effect.each([
       const restoreEntered = Deferred.makeUnsafe<void>();
       const releaseRestore = Deferred.makeUnsafe<void>();
       const calls: string[] = [];
+      const projectId = ProjectId.make("rollback-reservation-project");
+      const primary = { instanceId: providerInstanceId, model: "test-model" };
+      const projectStore = Layer.mock(ProjectStore.ProjectStoreV2)({
+        get: () => Effect.succeedSome({ workspaceRoot } as never),
+      });
+      const settings = ServerSettings.layerTest();
       const projection = {
         thread: {
           id: threadId,
-          projectId: ProjectId.make("rollback-reservation-project"),
+          projectId,
           worktreePath,
           branch: "feature/rollback-reservation",
           activeProviderThreadId: providerThreadId,
-          modelSelection: { instanceId: providerInstanceId, model: "test-model" },
+          modelSelection: primary,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          ...(paperclip
+            ? {
+                paperclipPolicy: {
+                  rootThreadId: threadId,
+                  projectId,
+                  projectUpdatedAt: "pinned-revision",
+                  workspaceRoot,
+                  primary,
+                },
+              }
+            : {}),
           deletedAt: null,
         },
         providerThread: {
@@ -461,10 +483,8 @@ it.effect.each([
             ThreadCommandExecutor.layer,
             NodeServices.layer,
             Layer.mock(ServerConfig.ServerConfig)({ worktreesDir } as never),
-            ServerSettings.layerTest(),
-            Layer.mock(ProjectStore.ProjectStoreV2)({
-              get: () => Effect.succeedSome({ workspaceRoot } as never),
-            }),
+            settings,
+            projectStore,
             layerNoTaskFolders,
             Layer.mock(GitWorkflow.GitWorkflowService)({}),
             Layer.mock(CheckpointService.CheckpointServiceV2)({
@@ -489,15 +509,34 @@ it.effect.each([
                 }),
             }),
             Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-              open: () =>
-                Deferred.succeed(openEntered, undefined).pipe(
+              open: ({ runtimePolicy }) =>
+                Effect.sync(() => {
+                  assert.equal(runtimePolicy.cwd, paperclip ? workspaceRoot : worktreePath);
+                  if (paperclip) {
+                    assert.isTrue(runtimePolicy.disableNativeSubagents);
+                    assert.isTrue(runtimePolicy.requireExactModelSelection);
+                    assert.deepEqual(runtimePolicy.workspace, { folders: [], extraRoots: [] });
+                  }
+                }).pipe(
+                  Effect.andThen(Deferred.succeed(openEntered, undefined)),
                   Effect.andThen(Deferred.await(release)),
                   Effect.as({} as never),
                 ),
             }),
-            Layer.mock(RuntimePolicy.RuntimePolicyV2)({
-              resolve: () => Effect.succeed({ cwd: worktreePath } as never),
-            }),
+            RuntimePolicy.layerFromProjectStore.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  projectStore,
+                  settings,
+                  Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                    getInstance: () => Effect.undefined,
+                  }),
+                  Layer.mock(WorkspaceFolders.WorkspaceFolders)({
+                    forThread: () => Effect.succeed({ folders: [], extraRoots: [] }),
+                  }),
+                ),
+              ),
+            ),
           ),
         ),
       );

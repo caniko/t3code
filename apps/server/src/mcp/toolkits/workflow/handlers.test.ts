@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Workflows from "../../../workflows/Workflows.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -275,87 +276,105 @@ it.effect("an answer sent through the tool names the client that sent it", () =>
   }),
 );
 
-it.effect(
-  "the server refuses a thread's call, so no answer sent through the tool lacks a client",
-  () =>
-    Effect.gen(function* () {
-      const named: Array<string | undefined> = [];
-      const scope: McpInvocationContext.McpInvocationScope = {
-        environmentId: EnvironmentId.make("environment:workflow"),
-        requestNamespace: "client:workflow",
-        thread: undefined,
-        client: fullAccess,
-        capabilities: new Set(["orchestration" as const]),
-        issuedAt: 0,
-      };
-      const thread = {
-        threadId: ThreadId.make("thread:triage"),
-        providerSessionId: "provider:triage",
-        providerInstanceId: ProviderInstanceId.make("codex"),
-      };
-      const result = yield* Effect.gen(function* () {
-        const server = yield* McpServer.McpServer;
-        const answer = (invocation: McpInvocationContext.McpInvocationScope) =>
-          server
-            .callTool({
-              name: "t3_workflow",
-              arguments: {
-                action: "signal",
-                runId: "run-1",
-                wait: "review",
-                value: { choice: "Yes" },
-              },
-            })
-            .pipe(
-              Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
-              Effect.provideService(
-                McpSchema.McpServerClient,
-                McpSchema.McpServerClient.of({
-                  clientId: 1,
+it.effect("only an eligible ordinary scoped caller or owner client can signal a workflow", () =>
+  Effect.gen(function* () {
+    const named: Array<string | undefined> = [];
+    const scope: McpInvocationContext.McpInvocationScope = {
+      environmentId: EnvironmentId.make("environment:workflow"),
+      requestNamespace: "client:workflow",
+      thread: undefined,
+      client: fullAccess,
+      capabilities: new Set(["orchestration" as const]),
+      issuedAt: 0,
+    };
+    const thread = {
+      threadId: ThreadId.make("thread:triage"),
+      providerSessionId: "provider:triage",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    };
+    const paperclip = { ...thread, threadId: ThreadId.make("thread:paperclip") };
+    const shell = McpToolAccessTestkit.liveThreadShell(paperclip.threadId);
+    const result = yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const answer = (invocation: McpInvocationContext.McpInvocationScope, action = "signal") =>
+        server
+          .callTool({
+            name: "t3_workflow",
+            arguments: {
+              action,
+              runId: "run-1",
+              wait: "review",
+              value: { choice: "Yes" },
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+            Effect.provideService(
+              McpSchema.McpServerClient,
+              McpSchema.McpServerClient.of({
+                clientId: 1,
+                protocolVersion: "2025-06-18",
+                clientCapabilities: {},
+                clientInfo: { name: "workflow-test", version: "1" },
+                initializePayload: {
                   protocolVersion: "2025-06-18",
-                  clientCapabilities: {},
+                  capabilities: {},
                   clientInfo: { name: "workflow-test", version: "1" },
-                  initializePayload: {
-                    protocolVersion: "2025-06-18",
-                    capabilities: {},
-                    clientInfo: { name: "workflow-test", version: "1" },
-                  },
-                  getClient: Effect.die("unused"),
-                }),
-              ),
-            );
-        // A full-access thread with every capability, and with or without a client beside it.
-        const refusals = yield* Effect.forEach(
-          [
-            { ...scope, client: undefined, thread },
-            { ...scope, thread },
-          ],
-          (invocation) => answer(invocation).pipe(Effect.flip),
-        );
-        const sent = yield* answer(scope);
-        return { refusals: refusals.map((error) => error.message), sent: sent.isError };
-      }).pipe(
-        Effect.provide(
-          McpHttpServer.toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer).pipe(
-            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-            Layer.provide(NodeCrypto.layer),
-            Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
-            Layer.provide(
-              Layer.mock(Workflows.Workflows)({
-                signal: (_address, _value, options) =>
-                  Effect.sync(() => (named.push(options.answeredBy), "delivered" as const)),
+                },
+                getClient: Effect.die("unused"),
               }),
             ),
+          );
+      const scoped = { ...scope, client: undefined, thread };
+      const sent = yield* answer(scoped);
+      const forbidden = yield* answer({ ...scoped, thread: paperclip });
+      const forbiddenRead = yield* answer(scoped, "list");
+      const owner = yield* answer(scope);
+      return { sent, forbidden, forbiddenRead, owner };
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerWorkflowToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(
+                  id === paperclip.threadId
+                    ? {
+                        ...shell,
+                        paperclipPolicy: {
+                          rootThreadId: id,
+                          projectId: shell.projectId,
+                          projectUpdatedAt: "test-revision",
+                          workspaceRoot: "/checkout",
+                          primary: shell.modelSelection,
+                        },
+                      }
+                    : McpToolAccessTestkit.liveThreadShell(id),
+                ),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(Workflows.Workflows)({
+              signal: (_address, _value, options) =>
+                Effect.sync(() => (named.push(options.answeredBy), "delivered" as const)),
+            }),
           ),
         ),
-      );
-      expect(result.refusals).toEqual([
-        "Tool 't3_workflow' not found",
-        "Tool 't3_workflow' not found",
-      ]);
-      expect(result.sent).toBe(false);
-      expect(named).toEqual(["t3 CLI"]);
-    }),
+      ),
+    );
+    expect(result.sent.structuredContent).toEqual({ delivery: "delivered" });
+    expect(result.owner.structuredContent).toEqual({ delivery: "delivered" });
+    for (const refusal of [result.forbidden, result.forbiddenRead]) {
+      expect(refusal.isError).toBe(true);
+      const error = refusal.content[0];
+      expect(error?.type === "text" ? JSON.parse(error.text) : null).toMatchObject({
+        code: "capability_denied",
+      });
+    }
+    expect(named).toEqual([thread.threadId, "t3 CLI"]);
+  }),
 );
 
 it.effect("withdraw names the caller who withdrew the question and says whether it was open", () =>

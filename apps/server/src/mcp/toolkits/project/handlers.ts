@@ -18,6 +18,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
+import * as Paperclip from "../../../orchestration-v2/PaperclipDispatchPolicy.ts";
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
@@ -229,13 +230,29 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const context = yield* readCaller();
         const { caller } = context;
+        const admission = scope.paperclipAdmission;
+        const admittedSelection = input.modelSelection;
+        if (
+          admission !== undefined &&
+          (admission.action !== "start" ||
+            input.scratch === true ||
+            (input.workspaceStrategy !== undefined && input.workspaceStrategy.type !== "root") ||
+            !Paperclip.matchesPrimary(admission, admittedSelection))
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Paperclip requires its admitted primary tuple and pinned project checkout.",
+          });
+        }
         // A retry with the same key replays the first launch: the ids derive
         // from the caller and the key, and the launch service replays a
         // command it already accepted.
         const commandId =
-          input.clientRequestId === undefined
-            ? yield* newCommandId()
-            : yield* launchCommandId(scope.requestNamespace, input.clientRequestId);
+          admission !== undefined
+            ? yield* launchCommandId("m3-paperclip-launch-v1", admission.requestId)
+            : input.clientRequestId === undefined
+              ? yield* newCommandId()
+              : yield* launchCommandId(scope.requestNamespace, input.clientRequestId);
         const threadId = ThreadId.make(commandId);
         const messageId = MessageId.make(commandId);
         const attachments = input.attachments ?? [];
@@ -287,7 +304,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // with and skips the checks only a new launch needs, which the project
         // may no longer pass, such as a base branch deleted since.
         const launched =
-          input.clientRequestId === undefined
+          input.clientRequestId === undefined && admission === undefined
             ? null
             : yield* context.threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
         const launchedModel =
@@ -299,7 +316,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message: "A launch retry must use the original project.",
           });
         const project =
-          replaying && input.workspaceStrategy?.type !== "existing_worktree"
+          admission === undefined &&
+          replaying &&
+          input.workspaceStrategy?.type !== "existing_worktree"
             ? undefined
             : yield* Project.ProjectService.pipe(
                 Effect.flatMap((projects) => projects.getById(projectId)),
@@ -317,6 +336,28 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   }),
                 ),
               );
+        if (admission !== undefined) {
+          if (project === undefined || !(yield* Paperclip.matchesCheckout(admission, project))) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "The Paperclip project or checkout no longer matches the admission.",
+            });
+          }
+          if (
+            launched !== null &&
+            (launched.paperclipPolicy === undefined ||
+              launched.paperclipPolicy.projectId !== admission.projectId ||
+              launched.paperclipPolicy.projectUpdatedAt !== admission.projectUpdatedAt ||
+              launched.paperclipPolicy.workspaceRoot !== admission.workspaceRoot ||
+              !Paperclip.matchesPrimary(admission, launched.paperclipPolicy.primary) ||
+              !Paperclip.matchesPrimary(admission, launched.modelSelection))
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "A Paperclip launch retry must match the admitted thread.",
+            });
+          }
+        }
         const workspaceStrategy =
           project !== undefined && input.workspaceStrategy?.type === "existing_worktree"
             ? {
@@ -394,6 +435,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // An outside caller that names no workspace follows the new-threads-in-a-worktree
         // default, as the composer does.
         const requestedStrategy =
+          admission === undefined &&
           workspaceStrategy === undefined &&
           caller === undefined &&
           project !== undefined &&
@@ -454,6 +496,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message:
               "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
           });
+        if (admission !== undefined && !Paperclip.matchesPrimary(admission, modelSelection)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "The resolved primary model does not match the Paperclip admission.",
+          });
+        }
         let startedRuntimeMode =
           projectDefaults !== undefined && input.runtimeMode === undefined
             ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
@@ -475,8 +523,23 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           projectId,
           title: input.title,
           ...(input.tags === undefined ? {} : { tags: input.tags }),
-          ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
-          ...(input.generateTitle === true ? {} : { titleRenamed: true }),
+          ...(admission === undefined && input.generateTitle !== undefined
+            ? { generateTitle: input.generateTitle }
+            : {}),
+          ...(admission === undefined && input.generateTitle === true
+            ? {}
+            : { titleRenamed: true }),
+          ...(admission === undefined
+            ? {}
+            : {
+                paperclipPolicy: {
+                  rootThreadId: threadId,
+                  projectId,
+                  projectUpdatedAt: admission.projectUpdatedAt,
+                  workspaceRoot: admission.workspaceRoot,
+                  primary: modelSelection,
+                },
+              }),
           modelSelection,
           runtimeMode: startedRuntimeMode,
           interactionMode,

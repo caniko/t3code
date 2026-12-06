@@ -49,6 +49,8 @@ import {
   buildAntigravityAcpSpawnInput,
   fleetixPoolQuotaOrigin,
   isAntigravitySignInRequiredError,
+  mirrorAntigravityUserConfig,
+  paperclipAntigravityHooks,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
@@ -289,6 +291,7 @@ export const AntigravityDriver: ProviderDriver<
     const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
+      disableNativeSubagents = false,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -373,6 +376,39 @@ export const AntigravityDriver: ProviderDriver<
             ),
           ),
         ));
+      let geminiHomeOverride: string | undefined;
+      if (disableNativeSubagents) {
+        const scopedHome = path.join(runtimeTempDirectory, "gemini");
+        const config = path.join(scopedHome, "config");
+        yield* Effect.gen(function* () {
+          yield* fileSystem.makeDirectory(config, { recursive: true, mode: 0o700 });
+          yield* fileSystem.symlink(profile.acpDirectory, path.join(scopedHome, "antigravity-acp"));
+          yield* fileSystem.writeFileString(
+            path.join(config, "hooks.json"),
+            paperclipAntigravityHooks,
+          );
+        }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderSetupError({
+                instanceId,
+                operation: "start",
+                detail: "Could not install the Paperclip Antigravity tool policy.",
+                cause,
+              }),
+          ),
+        );
+        yield* mirrorAntigravityUserConfig({
+          profileDirectory: scopedHome,
+          sourceDirectory: profile.geminiHome,
+          platform: profile.platform,
+          inheritSkillsManifest: true,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        );
+        geminiHomeOverride = scopedHome;
+      }
       return {
         executable,
         spawn: buildAntigravityAcpSpawnInput({
@@ -381,6 +417,7 @@ export const AntigravityDriver: ProviderDriver<
           cwd,
           baseEnv,
           auth,
+          ...(geminiHomeOverride === undefined ? {} : { geminiHomeOverride }),
           runtimeTempDirectory: useAlias
             ? path.join(alias, path.basename(runtimeTempDirectory))
             : runtimeTempDirectory,
@@ -399,12 +436,17 @@ export const AntigravityDriver: ProviderDriver<
     > {
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
       // agent's shell through `baseEnv`.
-      const { processEnvironment: threadEnvironment, ...runtimeInput } = input;
+      const {
+        processEnvironment: threadEnvironment,
+        disableNativeSubagents,
+        ...runtimeInput
+      } = input;
       const { executable, spawn } = yield* prepareSpawn(
         runtimeInput.cwd,
         threadEnvironment === undefined
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment },
+        disableNativeSubagents,
       );
       const fleetixPoolQuotaRoute = yield* provePoolRoute(spawn);
       const runtime = yield* makeAntigravityAcpRuntime({

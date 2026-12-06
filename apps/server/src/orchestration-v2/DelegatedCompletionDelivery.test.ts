@@ -13,6 +13,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  type OrchestrationV2PaperclipPolicy,
   type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
@@ -50,6 +51,13 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import {
+  AuthorizedDelegationParent,
+  AuthorizedMessageThread,
+  maxChildren,
+} from "./PaperclipDispatchPolicy.ts";
+import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
@@ -109,13 +117,29 @@ const providerInstance = {
   orchestrationAdapter,
   textGeneration: {} as ProviderInstance["textGeneration"],
 } satisfies ProviderInstance;
+const ompSelection = {
+  instanceId: ProviderInstanceId.make("omp"),
+  model: "openai-codex/gpt-6.2-sol",
+  options: [{ id: "thinking", value: "high" }],
+} satisfies ModelSelection;
+const ompInstance = {
+  ...providerInstance,
+  instanceId: ompSelection.instanceId,
+  orchestrationAdapter: { ...orchestrationAdapter, instanceId: ompSelection.instanceId },
+};
 
 const layerTestProviderInstanceRegistry = Layer.merge(
   ModelManifest.layerTest,
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
     getInstance: (instanceId) =>
-      Effect.succeed(instanceId === providerInstance.instanceId ? providerInstance : undefined),
-    listInstances: Effect.succeed([providerInstance]),
+      Effect.succeed(
+        instanceId === providerInstance.instanceId
+          ? providerInstance
+          : instanceId === ompInstance.instanceId
+            ? ompInstance
+            : undefined,
+      ),
+    listInstances: Effect.succeed([providerInstance, ompInstance]),
     listUnavailable: Effect.succeed([]),
     streamChanges: Stream.empty,
     subscribeChanges: Effect.never,
@@ -182,6 +206,7 @@ const seedParentWithTerminalTask = (input: {
   readonly completionWake?: "always" | "settled_only";
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
   readonly parentRunStatus?: "running" | "completed";
+  readonly paperclipPolicy?: OrchestrationV2PaperclipPolicy;
   readonly siblingTasks?: ReadonlyArray<{
     readonly id: NodeId;
     readonly deliveryState: "delivered" | "claimed";
@@ -216,6 +241,7 @@ const seedParentWithTerminalTask = (input: {
       interactionMode: "default",
       branch: null,
       worktreePath: null,
+      ...(input.paperclipPolicy === undefined ? {} : { paperclipPolicy: input.paperclipPolicy }),
     });
 
     yield* eventSink.write({
@@ -1415,8 +1441,9 @@ const seedRestartCancelledChild = (input: {
   readonly name: string;
   readonly completionWake: "always" | "settled_only";
   readonly continuationPending: boolean;
-  readonly runStatus?: "cancelled" | "completed" | "interrupted";
+  readonly runStatus?: "cancelled" | "completed" | "interrupted" | "running";
   readonly lostWork?: OrchestrationV2Run["restartCancelledBackgroundWork"];
+  readonly paperclipPolicy?: OrchestrationV2PaperclipPolicy;
   readonly now: DateTime.Utc;
 }) =>
   Effect.gen(function* () {
@@ -1440,6 +1467,9 @@ const seedRestartCancelledChild = (input: {
             title: input.name,
             providerInstanceId: modelSelection.instanceId,
             modelSelection,
+            ...(input.paperclipPolicy === undefined
+              ? {}
+              : { paperclipPolicy: input.paperclipPolicy }),
             runtimeMode: "full-access",
             interactionMode: "default",
             branch: null,
@@ -2043,6 +2073,102 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
 it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
   "subagent follow-ups",
   (it) => {
+    it.effect("rejects a Paperclip follow-up while six other descendants are active", () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const parentThreadId = ThreadId.make("thread:paperclip-capacity");
+        const projectId = ProjectId.make("project:paperclip-capacity");
+        const parentRunId = RunId.make("run:paperclip-capacity");
+        const rootNodeId = NodeId.make("node:paperclip-capacity");
+        const paperclipPolicy = {
+          rootThreadId: parentThreadId,
+          projectId,
+          projectUpdatedAt: DateTime.formatIso(now),
+          workspaceRoot: `/workspace/${projectId}`,
+          primary: modelSelection,
+        };
+        yield* seedParentWithTerminalTask({
+          threadId: parentThreadId,
+          projectId,
+          runId: parentRunId,
+          rootNodeId,
+          taskId: NodeId.make("node:paperclip-capacity-seed"),
+          deliveryState: "acknowledged",
+          paperclipPolicy,
+          now,
+        });
+        const common = {
+          parentThreadId,
+          projectId,
+          parentRunId,
+          rootNodeId,
+          paperclipPolicy,
+          now,
+          completionWake: "settled_only" as const,
+          continuationPending: false,
+        };
+        const finished = yield* seedRestartCancelledChild({
+          ...common,
+          name: "paperclip-finished",
+          runStatus: "completed",
+        });
+        yield* orchestrator.recoverDelegatedTasks;
+        const siblings = yield* Effect.forEach(
+          Array.from({ length: maxChildren }, (_, n) => n),
+          (n) =>
+            seedRestartCancelledChild({
+              ...common,
+              name: `paperclip-sibling-${n}`,
+              runStatus: "running",
+            }),
+        );
+        const send = (request: string) =>
+          orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`command:paperclip-followup:${request}`),
+              threadId: finished.childThreadId,
+              messageId: MessageId.make(`message:paperclip-followup:${request}`),
+              text: "Continue the completed task",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+              dispatchMode: { type: "start_immediately" },
+            })
+            .pipe(Effect.provideService(AuthorizedMessageThread, finished.childThreadId));
+        const before = yield* orchestrator.getThreadProjection(finished.childThreadId);
+        const refused = yield* send("full").pipe(Effect.flip);
+        assert.include(refused.message, "already has 6 active children");
+        const after = yield* orchestrator.getThreadProjection(finished.childThreadId);
+        assert.deepEqual(after.runs, before.runs);
+
+        const sibling = siblings[0]!;
+        yield* sink.write({
+          events: [
+            runEvent({
+              threadId: sibling.childThreadId,
+              runId: sibling.childRunId,
+              ordinal: 1,
+              status: "completed",
+              now,
+            }),
+          ],
+        });
+        yield* orchestrator.recoverDelegatedTasks;
+        const accepted = yield* send("slot-available");
+        assert.isTrue(
+          accepted.storedEvents.some(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.childThreadId === finished.childThreadId &&
+              event.payload.result === null,
+          ),
+        );
+      }),
+    );
+
     it.effect("a late unobserved read wakes a pending result without restarting", () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -2320,149 +2446,187 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         assert.notEqual(deliveryRun?.status, "queued");
       }),
     );
-    it.effect("pauses queued follow-up cards and resumes them", () =>
-      Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const eventSink = yield* EventSink.EventSinkV2;
-        const now = yield* DateTime.now;
-        const parentThreadId = ThreadId.make("thread:held-followup-parent");
-        const projectId = ProjectId.make("project:held-followup");
-        const parentRunId = RunId.make("run:held-followup-parent");
-        const rootNodeId = NodeId.make("node:held-followup-parent");
-        yield* seedParentWithTerminalTask({
-          threadId: parentThreadId,
-          projectId,
-          runId: parentRunId,
-          rootNodeId,
-          taskId: NodeId.make("node:held-followup-seed"),
-          deliveryState: "acknowledged",
-          now,
-        });
-        const child = yield* seedRestartCancelledChild({
-          parentThreadId,
-          projectId,
-          parentRunId,
-          rootNodeId,
-          name: "held-followup-child",
-          completionWake: "always",
-          continuationPending: false,
-          runStatus: "completed",
-          now,
-        });
-        yield* orchestrator.recoverDelegatedTasks;
-        const send = (name: string) =>
-          orchestrator.dispatch({
-            type: "message.dispatch",
-            createdBy: "agent",
-            creationSource: "mcp",
-            commandId: CommandId.make(`command:held-followup:${name}`),
-            threadId: child.childThreadId,
-            senderThreadId: parentThreadId,
-            messageId: MessageId.make(`message:held-followup:${name}`),
-            text: name,
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
+    it.effect.each(["ordinary", "Paperclip at capacity"] as const)(
+      "pauses queued follow-up cards and resumes them (%s)",
+      (kind) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const prefix = kind === "ordinary" ? "held-followup" : "held-followup-paperclip";
+          const parentThreadId = ThreadId.make(`thread:${prefix}-parent`);
+          const projectId = ProjectId.make(`project:${prefix}`);
+          const parentRunId = RunId.make(`run:${prefix}-parent`);
+          const rootNodeId = NodeId.make(`node:${prefix}-parent`);
+          const paperclip =
+            kind === "ordinary"
+              ? {}
+              : {
+                  paperclipPolicy: {
+                    rootThreadId: parentThreadId,
+                    projectId,
+                    projectUpdatedAt: DateTime.formatIso(now),
+                    workspaceRoot: `/workspace/${projectId}`,
+                    primary: modelSelection,
+                  },
+                };
+          yield* seedParentWithTerminalTask({
+            threadId: parentThreadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId,
+            taskId: NodeId.make(`node:${prefix}-seed`),
+            deliveryState: "acknowledged",
+            now,
+            ...paperclip,
           });
-        yield* send("active");
-        yield* send("queued");
-        const before = yield* orchestrator.getThreadProjection(child.childThreadId);
-        const active = before.runs.find((run) => run.ordinal === 2)!;
-        const queued = before.runs.find((run) => run.ordinal === 3)!;
-        assert.equal(queued.status, "queued");
-        const waitForStatus = (afterSequence: number, status: string) =>
-          eventSink.stream({ afterSequence, eventType: "subagent.updated" }).pipe(
-            Stream.filter(
-              (stored) =>
-                stored.event.type === "subagent.updated" &&
-                stored.event.payload.id === queued.delegatedTaskId &&
-                stored.event.payload.status === status,
-            ),
-            Stream.take(1),
-            Stream.runHead,
-          );
-        const afterSequence = yield* eventSink.latestSequence();
-        yield* orchestrator.dispatch({
-          type: "thread.stop",
-          threadId: child.childThreadId,
-          commandId: CommandId.make("command:held-followup:stop"),
-        });
-        yield* waitForStatus(afterSequence, "idle");
-        const paused = yield* orchestrator.getThreadProjection(parentThreadId);
-        const task = paused.subagents.find((row) => row.id === queued.delegatedTaskId)!;
-        assert.equal(task.status, "idle");
-        assert.isNull(task.result);
-        assert.equal(paused.nodes.find((row) => row.id === task.id)?.status, "idle");
-        assert.equal(
-          paused.turnItems.find((row) => row.type === "subagent" && row.subagentId === task.id)
-            ?.status,
-          "idle",
-        );
-        const endedSequence = yield* eventSink.latestSequence();
-        yield* eventSink.write({
-          events: [
-            {
-              id: EventId.make("event:held-followup-active-ended"),
-              type: "run.updated",
-              threadId: child.childThreadId,
-              runId: active.id,
-              occurredAt: now,
-              payload: { ...active, status: "interrupted", startedAt: now, completedAt: now },
-            },
-          ],
-        });
-        const activeTask = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
-          (row) => row.id === active.delegatedTaskId,
-        )!;
-        if (activeTask.result === null) {
-          yield* eventSink
-            .stream({ afterSequence: endedSequence, eventType: "subagent.updated" })
-            .pipe(
+          const child = yield* seedRestartCancelledChild({
+            parentThreadId,
+            projectId,
+            parentRunId,
+            rootNodeId,
+            name: `${prefix}-child`,
+            completionWake: "always",
+            continuationPending: false,
+            runStatus: "completed",
+            now,
+            ...paperclip,
+          });
+          yield* orchestrator.recoverDelegatedTasks;
+          const send = (name: string) =>
+            orchestrator
+              .dispatch({
+                type: "message.dispatch",
+                createdBy: "agent",
+                creationSource: "mcp",
+                commandId: CommandId.make(`command:${prefix}:${name}`),
+                threadId: child.childThreadId,
+                senderThreadId: parentThreadId,
+                messageId: MessageId.make(`message:${prefix}:${name}`),
+                text: name,
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" },
+              })
+              .pipe(Effect.provideService(AuthorizedMessageThread, child.childThreadId));
+          yield* send("active");
+          yield* send("queued");
+          const before = yield* orchestrator.getThreadProjection(child.childThreadId);
+          const active = before.runs.find((run) => run.ordinal === 2)!;
+          const queued = before.runs.find((run) => run.ordinal === 3)!;
+          assert.equal(queued.status, "queued");
+          const waitForStatus = (afterSequence: number, status: string) =>
+            eventSink.stream({ afterSequence, eventType: "subagent.updated" }).pipe(
               Stream.filter(
                 (stored) =>
                   stored.event.type === "subagent.updated" &&
-                  stored.event.payload.id === active.delegatedTaskId &&
-                  stored.event.payload.status === "interrupted",
+                  stored.event.payload.id === queued.delegatedTaskId &&
+                  stored.event.payload.status === status,
               ),
               Stream.take(1),
               Stream.runHead,
             );
-        }
-        const shell = (yield* orchestrator.getShellSnapshot()).threads.find(
-          (row) => row.id === parentThreadId,
-        )!;
-        assert.isFalse((shell.pendingBackgroundTasks ?? []).some((row) => row.taskId === task.id));
-        const resumeSequence = yield* eventSink.latestSequence();
-        yield* orchestrator.dispatch({
-          type: "queue.resume",
-          threadId: child.childThreadId,
-          commandId: CommandId.make("command:held-followup:resume"),
-        });
-        yield* waitForStatus(resumeSequence, "running");
-        const resumed = yield* orchestrator.getThreadProjection(parentThreadId);
-        assert.equal(resumed.subagents.find((row) => row.id === task.id)?.status, "running");
-        assert.isNull(resumed.subagents.find((row) => row.id === task.id)?.result);
+          const afterSequence = yield* eventSink.latestSequence();
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            threadId: child.childThreadId,
+            commandId: CommandId.make(`command:${prefix}:stop`),
+          });
+          yield* waitForStatus(afterSequence, "idle");
+          const paused = yield* orchestrator.getThreadProjection(parentThreadId);
+          const task = paused.subagents.find((row) => row.id === queued.delegatedTaskId)!;
+          assert.equal(task.status, "idle");
+          assert.isNull(task.result);
+          assert.equal(paused.nodes.find((row) => row.id === task.id)?.status, "idle");
+          assert.equal(
+            paused.turnItems.find((row) => row.type === "subagent" && row.subagentId === task.id)
+              ?.status,
+            "idle",
+          );
+          const endedSequence = yield* eventSink.latestSequence();
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`event:${prefix}-active-ended`),
+                type: "run.updated",
+                threadId: child.childThreadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...active, status: "interrupted", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          const activeTask = (yield* orchestrator.getThreadProjection(
+            parentThreadId,
+          )).subagents.find((row) => row.id === active.delegatedTaskId)!;
+          if (activeTask.result === null) {
+            yield* eventSink
+              .stream({ afterSequence: endedSequence, eventType: "subagent.updated" })
+              .pipe(
+                Stream.filter(
+                  (stored) =>
+                    stored.event.type === "subagent.updated" &&
+                    stored.event.payload.id === active.delegatedTaskId &&
+                    stored.event.payload.status === "interrupted",
+                ),
+                Stream.take(1),
+                Stream.runHead,
+              );
+          }
+          const shell = (yield* orchestrator.getShellSnapshot()).threads.find(
+            (row) => row.id === parentThreadId,
+          )!;
+          assert.isFalse(
+            (shell.pendingBackgroundTasks ?? []).some((row) => row.taskId === task.id),
+          );
+          if (kind !== "ordinary") {
+            // The held queue already reserves the sixth slot for this child.
+            for (let i = 1; i < maxChildren; i++) {
+              yield* seedRestartCancelledChild({
+                parentThreadId,
+                projectId,
+                parentRunId,
+                rootNodeId,
+                now,
+                ...paperclip,
+                name: `${prefix}-sibling-${i}`,
+                completionWake: "settled_only",
+                continuationPending: false,
+                runStatus: "running",
+              });
+            }
+          }
+          const resumeSequence = yield* eventSink.latestSequence();
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            threadId: child.childThreadId,
+            commandId: CommandId.make(`command:${prefix}:resume`),
+          });
+          yield* waitForStatus(resumeSequence, "running");
+          const resumed = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.equal(resumed.subagents.find((row) => row.id === task.id)?.status, "running");
+          assert.isNull(resumed.subagents.find((row) => row.id === task.id)?.result);
 
-        const started = (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.find(
-          (run) => run.id === queued.id,
-        )!;
-        const waitingSequence = yield* eventSink.latestSequence();
-        yield* eventSink.write({
-          events: [
-            {
-              id: EventId.make("event:held-followup-waiting"),
-              type: "run.updated",
-              threadId: child.childThreadId,
-              runId: started.id,
-              occurredAt: now,
-              payload: { ...started, status: "waiting" },
-            },
-          ],
-        });
-        yield* waitForStatus(waitingSequence, "waiting");
-        const waiting = yield* orchestrator.getThreadProjection(parentThreadId);
-        assert.equal(waiting.subagents.find((row) => row.id === task.id)?.status, "waiting");
-        assert.equal(waiting.nodes.find((row) => row.id === task.id)?.status, "waiting");
-      }),
+          const started = (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.find(
+            (run) => run.id === queued.id,
+          )!;
+          const waitingSequence = yield* eventSink.latestSequence();
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`event:${prefix}-waiting`),
+                type: "run.updated",
+                threadId: child.childThreadId,
+                runId: started.id,
+                occurredAt: now,
+                payload: { ...started, status: "waiting" },
+              },
+            ],
+          });
+          yield* waitForStatus(waitingSequence, "waiting");
+          const waiting = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.equal(waiting.subagents.find((row) => row.id === task.id)?.status, "waiting");
+          assert.equal(waiting.nodes.find((row) => row.id === task.id)?.status, "waiting");
+        }),
     );
 
     it.effect("checkpoint retry releases a pending sibling after its wake offer failed", () =>
@@ -4456,167 +4620,392 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
-    it.effect("serializes a recovered child answer with its parent and tracks the follow-up", () =>
-      Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const eventSink = yield* EventSink.EventSinkV2;
-        const now = yield* DateTime.now;
-        const parentThreadId = ThreadId.make("thread:question-answer-parent");
-        const projectId = ProjectId.make("project:question-answer");
-        const parentRunId = RunId.make("run:question-answer-parent");
-        const rootNodeId = NodeId.make("node:question-answer-parent");
-        yield* seedParentWithTerminalTask({
-          threadId: parentThreadId,
-          projectId,
-          runId: parentRunId,
-          rootNodeId,
-          taskId: NodeId.make("node:question-answer-seed"),
-          deliveryState: "acknowledged",
-          now,
-        });
-        const child = yield* seedRestartCancelledChild({
-          parentThreadId,
-          projectId,
-          parentRunId,
-          rootNodeId,
-          name: "question-answer-child",
-          completionWake: "always",
-          continuationPending: false,
-          now,
-        });
-        // The cancelled result is published before anyone answers the question.
-        yield* orchestrator.recoverDelegatedTasks;
-        assert.isNotNull(
-          (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
-            (task) => task.id === child.taskId,
-          )?.result,
-        );
-        const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.find(
-          (run) => run.id === parentRunId,
-        )!;
-        yield* eventSink.write({
-          events: [
-            {
-              id: EventId.make("event:question-answer-parent-completed"),
-              type: "run.updated",
-              threadId: parentThreadId,
-              runId: parentRunId,
-              occurredAt: now,
-              payload: { ...parentRun, status: "completed", completedAt: now },
+    it.effect(
+      "rejects raw Paperclip delegation and starts the child with a parent-bound grant",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("paperclip-delegation-parent");
+          const projectId = ProjectId.make("paperclip-delegation-project");
+          const runId = RunId.make("paperclip-delegation-run");
+          const rootNodeId = NodeId.make("paperclip-delegation-root");
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId,
+            rootNodeId,
+            taskId: NodeId.make("paperclip-delegation-previous-task"),
+            deliveryState: "acknowledged",
+            paperclipPolicy: {
+              rootThreadId: threadId,
+              projectId,
+              projectUpdatedAt: DateTime.formatIso(now),
+              workspaceRoot: "/checkout",
+              primary: modelSelection,
             },
-          ],
-        });
-        const requestId = RuntimeRequestId.make("request:question-answer");
-        const nodeId = NodeId.make("node:question-answer-request");
-        yield* eventSink.write({
-          commandId: CommandId.make("command:seed-question-answer"),
-          events: [
-            {
-              id: EventId.make("event:question-answer-request"),
-              type: "runtime-request.updated",
-              threadId: child.childThreadId,
-              nodeId,
-              occurredAt: now,
-              payload: {
-                id: requestId,
-                nodeId,
-                providerTurnId: null,
-                nativeRequestRef: null,
-                kind: "user_input",
-                status: "pending",
-                responseCapability: { type: "message" },
-                createdAt: now,
-                resolvedAt: null,
+            now,
+          });
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("paperclip-delegation-running-root"),
+                type: "node.updated",
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                occurredAt: now,
+                payload: {
+                  id: rootNodeId,
+                  threadId,
+                  runId,
+                  parentNodeId: null,
+                  rootNodeId,
+                  kind: "root_turn",
+                  status: "running",
+                  countsForRun: true,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: now,
+                  completedAt: null,
+                },
               },
-            },
-            {
-              id: EventId.make("event:question-answer-item"),
-              type: "turn-item.updated",
-              threadId: child.childThreadId,
-              nodeId,
-              occurredAt: now,
-              payload: {
-                id: TurnItemId.make("turn-item:question-answer"),
-                type: "user_input_request",
-                threadId: child.childThreadId,
-                runId: child.childRunId,
-                nodeId,
-                providerThreadId: null,
-                providerTurnId: null,
-                nativeItemRef: null,
-                parentItemId: null,
-                ordinal: 0,
-                status: "waiting",
-                title: null,
-                startedAt: now,
-                completedAt: null,
-                updatedAt: now,
-                requestId,
-                questions: [
-                  { id: "color", header: "Color", question: "Which color?", options: [] },
-                ],
-              },
-            },
-          ],
-        });
+            ],
+          });
+          const request = {
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("paperclip-delegation-request"),
+            parentThreadId: threadId,
+            parentRunId: runId,
+            parentNodeId: rootNodeId,
+            task: "Review the work",
+            modelSelection: ompSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          } as const;
+          const dispatch = orchestrator.dispatch(request);
+          const raw = yield* dispatch.pipe(Effect.flip);
+          assert.propertyVal(raw, "_tag", "OrchestratorCommandRejectedError");
+          assert.match(String(raw.cause), /authenticated MCP session/);
+          assert.propertyVal(
+            yield* dispatch.pipe(
+              Effect.provideService(AuthorizedDelegationParent, ThreadId.make("different-parent")),
+              Effect.flip,
+            ),
+            "_tag",
+            "OrchestratorCommandRejectedError",
+          );
+          yield* dispatch.pipe(Effect.provideService(AuthorizedDelegationParent, threadId));
+          const parent = yield* orchestrator.getThreadProjection(threadId);
+          const task = parent.subagents.find((task) => task.prompt === request.task);
+          assert.isString(task?.childThreadId);
+          const child = yield* orchestrator.getThreadProjection(task!.childThreadId!);
+          assert.equal(child.thread.paperclipPolicy?.rootThreadId, threadId);
+          const firstRun = child.runs[0];
+          assert.deepEqual(firstRun?.modelSelection, ompSelection);
+          assert.equal(
+            child.messages.find((message) => message.id === firstRun?.userMessageId)?.text,
+            request.task,
+          );
+          assert.propertyVal(
+            yield* dispatch.pipe(Effect.flip),
+            "_tag",
+            "OrchestratorCommandRejectedError",
+          );
+        }),
+    );
 
-        const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
-        const parentHeld = yield* Deferred.make<void>();
-        const releaseParent = yield* Deferred.make<void>();
-        const answerWaiting = yield* Deferred.make<void>();
-        const withLock = executor.withLock;
-        const parentMutation = yield* withLock(
-          parentThreadId,
-          Deferred.succeed(parentHeld, undefined).pipe(
-            Effect.andThen(Deferred.await(releaseParent)),
-          ),
-        ).pipe(Effect.forkScoped({ startImmediately: true }));
-        yield* Deferred.await(parentHeld);
-        const observeLock: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withLock"] = (
-          key,
-          effect,
-        ) =>
-          key === parentThreadId
-            ? Deferred.succeed(answerWaiting, undefined).pipe(Effect.andThen(withLock(key, effect)))
-            : withLock(key, effect);
-        const spy = vi.spyOn(executor, "withLock").mockImplementation(observeLock);
-        yield* Effect.gen(function* () {
-          const answer = yield* orchestrator
-            .dispatch({
+    it.effect.each(["ordinary", "Paperclip"] as const)(
+      "serializes a recovered child answer and checks continuation authority (%s)",
+      (scope) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const key = `question-answer-${scope.toLowerCase()}`;
+          const parentThreadId = ThreadId.make(`thread:${key}-parent`);
+          const projectId = ProjectId.make(`project:${key}`);
+          const parentRunId = RunId.make(`run:${key}-parent`);
+          const rootNodeId = NodeId.make(`node:${key}-parent`);
+          const paperclipPolicy =
+            scope === "Paperclip"
+              ? {
+                  rootThreadId: parentThreadId,
+                  projectId,
+                  projectUpdatedAt: DateTime.formatIso(now),
+                  workspaceRoot: `/workspace/${projectId}`,
+                  primary: modelSelection,
+                }
+              : undefined;
+          yield* seedParentWithTerminalTask({
+            threadId: parentThreadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId,
+            taskId: NodeId.make(`node:${key}-seed`),
+            deliveryState: "acknowledged",
+            ...(paperclipPolicy === undefined ? {} : { paperclipPolicy }),
+            now,
+          });
+          const child = yield* seedRestartCancelledChild({
+            parentThreadId,
+            projectId,
+            parentRunId,
+            rootNodeId,
+            name: `${key}-child`,
+            completionWake: "always",
+            continuationPending: false,
+            ...(paperclipPolicy === undefined ? {} : { paperclipPolicy }),
+            now,
+          });
+          // The cancelled result is published before anyone answers the question.
+          yield* orchestrator.recoverDelegatedTasks;
+          assert.isNotNull(
+            (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+              (task) => task.id === child.taskId,
+            )?.result,
+          );
+          const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.find(
+            (run) => run.id === parentRunId,
+          )!;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`event:${key}-parent-completed`),
+                type: "run.updated",
+                threadId: parentThreadId,
+                runId: parentRunId,
+                occurredAt: now,
+                payload: { ...parentRun, status: "completed", completedAt: now },
+              },
+            ],
+          });
+          const requestId = RuntimeRequestId.make(`request:${key}`);
+          const nodeId = NodeId.make(`node:${key}-request`);
+          const [recoveredQuestion] = yield* eventSink.write({
+            commandId: CommandId.make(`command:seed-${key}`),
+            events: [
+              {
+                id: EventId.make(`event:${key}-request`),
+                type: "runtime-request.updated",
+                threadId: child.childThreadId,
+                nodeId,
+                occurredAt: now,
+                payload: {
+                  id: requestId,
+                  nodeId,
+                  providerTurnId: null,
+                  nativeRequestRef: null,
+                  kind: "user_input",
+                  status: "pending",
+                  responseCapability: { type: "message" },
+                  createdAt: now,
+                  resolvedAt: null,
+                },
+              },
+              {
+                id: EventId.make(`event:${key}-item`),
+                type: "turn-item.updated",
+                threadId: child.childThreadId,
+                nodeId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`turn-item:${key}`),
+                  type: "user_input_request",
+                  threadId: child.childThreadId,
+                  runId: child.childRunId,
+                  nodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 0,
+                  status: "waiting",
+                  title: null,
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                  requestId,
+                  questions: [
+                    { id: "color", header: "Color", question: "Which color?", options: [] },
+                  ],
+                },
+              },
+            ],
+          });
+          const response = {
+            type: "runtime-request.respond" as const,
+            commandId: CommandId.make(`command:${key}`),
+            threadId: child.childThreadId,
+            requestId,
+            answers: { color: "Blue" },
+          };
+          if (scope === "Paperclip") {
+            const event = recoveredQuestion?.event;
+            if (event?.type !== "runtime-request.updated")
+              return assert.fail("Missing recovered question");
+            const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+            const childProjection = yield* orchestrator.getThreadProjection(child.childThreadId);
+            const wakes: string[] = [];
+            yield* Effect.gen(function* () {
+              const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+              yield* reactor.handle(event);
+            }).pipe(
+              Effect.provide(
+                DelegatedTaskQuestionReactor.layer.pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                        getThread: () => Effect.succeed(childProjection.thread),
+                        getThreadRecords: (id) =>
+                          Effect.succeed(id === parentThreadId ? parent : childProjection),
+                        getRuntimeRequest: () => Effect.succeed(event.payload),
+                      }),
+                      Layer.mock(Orchestrator.OrchestratorV2)({
+                        dispatch: (command) =>
+                          Effect.gen(function* () {
+                            if (
+                              command.type === "message.dispatch" &&
+                              command.threadId === parentThreadId &&
+                              (yield* AuthorizedMessageThread) === parentThreadId
+                            ) {
+                              wakes.push(command.text);
+                            }
+                            return { sequence: 0, storedEvents: [] };
+                          }),
+                      }),
+                    ),
+                  ),
+                ),
+              ),
+            );
+            assert.lengthOf(wakes, 1);
+            assert.include(wakes[0], "Report this recovered question as a blocker.");
+            assert.include(wakes[0], "dismissal without an answer is available only in the M3 UI.");
+            assert.notInclude(wakes[0], "signed continuation");
+            const error = yield* orchestrator.dispatch(response).pipe(Effect.flip);
+            assert.propertyVal(error, "_tag", "OrchestratorCommandRejectedError");
+            assert.propertyVal(
+              error,
+              "cause",
+              "Sending to a Paperclip thread requires its signed continuation admission.",
+            );
+            const unchanged = yield* orchestrator.getThreadProjection(child.childThreadId);
+            assert.equal(
+              unchanged.runtimeRequests.find((row) => row.id === requestId)?.status,
+              "pending",
+            );
+            assert.isFalse(
+              unchanged.runs.some((run) => run.userMessageId === `async-answer:${requestId}`),
+            );
+            const cancelWithAnswersError = yield* orchestrator
+              .dispatch({
+                ...response,
+                commandId: CommandId.make(`command:${key}-cancel-with-answers`),
+                decision: "cancel",
+              })
+              .pipe(Effect.flip);
+            assert.propertyVal(cancelWithAnswersError, "_tag", "OrchestratorCommandRejectedError");
+            const cancelWithAttachmentsError = yield* orchestrator
+              .dispatch({
+                type: "runtime-request.respond",
+                commandId: CommandId.make(`command:${key}-cancel-with-attachments`),
+                threadId: child.childThreadId,
+                requestId,
+                decision: "cancel",
+                attachmentsByQuestionId: { color: [] },
+              })
+              .pipe(Effect.flip);
+            assert.propertyVal(
+              cancelWithAttachmentsError,
+              "_tag",
+              "OrchestratorCommandRejectedError",
+            );
+            const stillPending = yield* orchestrator.getThreadProjection(child.childThreadId);
+            assert.equal(
+              stillPending.runtimeRequests.find((row) => row.id === requestId)?.status,
+              "pending",
+            );
+            assert.isUndefined(
+              stillPending.runtimeRequests.find((row) => row.id === requestId)?.answers,
+            );
+            yield* orchestrator.dispatch({
               type: "runtime-request.respond",
-              commandId: CommandId.make("command:question-answer"),
+              commandId: CommandId.make(`command:${key}-cancel-only`),
               threadId: child.childThreadId,
               requestId,
-              answers: { color: "Blue" },
-            })
-            .pipe(Effect.forkScoped({ startImmediately: true }));
-          yield* Effect.raceFirst(Deferred.await(answerWaiting), Fiber.join(answer));
-          const waiting = yield* orchestrator.getThreadProjection(child.childThreadId);
-          assert.equal(
-            waiting.runtimeRequests.find((row) => row.id === requestId)?.status,
-            "pending",
-          );
-          assert.isFalse((yield* executor.activeKeys).includes(child.childThreadId));
-          yield* Deferred.succeed(releaseParent, undefined);
-          yield* Fiber.join(parentMutation);
-          yield* Fiber.join(answer);
-        }).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())));
+              decision: "cancel",
+            });
+            const dismissed = yield* orchestrator.getThreadProjection(child.childThreadId);
+            assert.equal(
+              dismissed.runtimeRequests.find((row) => row.id === requestId)?.status,
+              "resolved",
+            );
+            assert.isUndefined(
+              dismissed.runtimeRequests.find((row) => row.id === requestId)?.answers,
+            );
+            return;
+          }
 
-        const answerRun = (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.find(
-          (run) => run.userMessageId === MessageId.make(`async-answer:${requestId}`),
-        );
-        assert.isDefined(answerRun?.delegatedTaskId);
-        const followup = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
-          (task) => task.id === answerRun?.delegatedTaskId,
-        );
-        assert.equal(followup?.childThreadId, child.childThreadId);
-        assert.isNull(followup?.result);
-        assert.isTrue(
-          (yield* orchestrator.getThreadShell(parentThreadId))?.pendingBackgroundTasks?.some(
-            (task) => task.kind === "subagent" && task.childThreadId === child.childThreadId,
-          ),
-        );
-      }),
+          const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+          const parentHeld = yield* Deferred.make<void>();
+          const releaseParent = yield* Deferred.make<void>();
+          const answerWaiting = yield* Deferred.make<void>();
+          const withLock = executor.withLock;
+          const parentMutation = yield* withLock(
+            parentThreadId,
+            Deferred.succeed(parentHeld, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseParent)),
+            ),
+          ).pipe(Effect.forkScoped({ startImmediately: true }));
+          yield* Deferred.await(parentHeld);
+          const observeLock: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withLock"] = (
+            key,
+            effect,
+          ) =>
+            key === parentThreadId
+              ? Deferred.succeed(answerWaiting, undefined).pipe(
+                  Effect.andThen(withLock(key, effect)),
+                )
+              : withLock(key, effect);
+          const spy = vi.spyOn(executor, "withLock").mockImplementation(observeLock);
+          yield* Effect.gen(function* () {
+            const answer = yield* orchestrator
+              .dispatch(response)
+              .pipe(Effect.forkScoped({ startImmediately: true }));
+            yield* Effect.raceFirst(Deferred.await(answerWaiting), Fiber.join(answer));
+            const waiting = yield* orchestrator.getThreadProjection(child.childThreadId);
+            assert.equal(
+              waiting.runtimeRequests.find((row) => row.id === requestId)?.status,
+              "pending",
+            );
+            assert.isFalse((yield* executor.activeKeys).includes(child.childThreadId));
+            yield* Deferred.succeed(releaseParent, undefined);
+            yield* Fiber.join(parentMutation);
+            yield* Fiber.join(answer);
+          }).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())));
+
+          const answerRun = (yield* orchestrator.getThreadProjection(
+            child.childThreadId,
+          )).runs.find((run) => run.userMessageId === MessageId.make(`async-answer:${requestId}`));
+          assert.isDefined(answerRun?.delegatedTaskId);
+          const followup = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+            (task) => task.id === answerRun?.delegatedTaskId,
+          );
+          assert.equal(followup?.childThreadId, child.childThreadId);
+          assert.isNull(followup?.result);
+          assert.isTrue(
+            (yield* orchestrator.getThreadShell(parentThreadId))?.pendingBackgroundTasks?.some(
+              (task) => task.kind === "subagent" && task.childThreadId === child.childThreadId,
+            ),
+          );
+        }),
     );
   },
 );

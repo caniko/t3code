@@ -88,6 +88,22 @@ function permissionRequest(
 }
 
 describe("AntigravityAdapterV2 flavor", () => {
+  it("denies native child launches even in full-access on a Paperclip turn", () => {
+    const request = permissionRequest("native-child", []);
+    const policy = {
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      cwd: "/checkout",
+    } as const;
+    for (const title of ["Run invoke_subagent", "Run start_subagent?", "Running swarm"]) {
+      const launch = { ...request, toolCall: { ...request.toolCall, title } };
+      assert.equal(
+        flavor.permissionDisposition?.({ ...policy, disableNativeSubagents: true }, launch),
+        "deny",
+      );
+      assert.notEqual(flavor.permissionDisposition?.(policy, launch), "deny");
+    }
+  });
   it("keeps a successful subagent launch running until the parent turn becomes idle", () => {
     const batch = flavor.extractSubagentUpdate?.({
       toolCallId: "trajectory:4",
